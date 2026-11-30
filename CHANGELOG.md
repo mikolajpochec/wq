@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.2 (2026-11-30)
+
+- **Shortcuts keep working next to password fields.** Aiming, the quick-mark prompt and search now work while another app has secure input on: a password or 2-step verification field in a browser, or a terminal's secure keyboard entry (Ghostty, for example, turns it on by itself at password prompts). Before, they opened but heard no keys, so WindowQueue's shortcuts seemed to stop working at random.
+
 ## 1.6.1 (2026-11-26)
 
 - **Step between monitors.** ⌃⌥[ and ⌃⌥] go to the monitor on the left or the right, coming round at the ends. Add Shift (⌃⌥⇧[ and ⌃⌥⇧]) to take the window along. All four can be changed in Settings › Shortcuts.
