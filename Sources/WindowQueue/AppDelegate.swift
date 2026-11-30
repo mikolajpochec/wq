@@ -529,6 +529,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         aimClickMonitor = nil
     }
 
+    /// While an app holds secure input no key press reaches our taps, so a mode that reads keys
+    /// would open deaf and leave the keys to the app in front. Says why instead, naming the app.
+    private func keysBlockedBySecureInput(for mode: String) -> Bool {
+        guard let pid = SecureInput.currentOwnerPID() else { return false }
+        let name = pid > 0 ? NSRunningApplication(processIdentifier: pid)?.localizedName : nil
+        Diagnostics.note("\(mode): blocked by secure input pid=\(pid) app=\(name ?? "?")")
+        let notice = SecureInput.notice(appName: name)
+        toast?.showCentred(title: notice.title, subtitle: notice.subtitle)
+        return true
+    }
+
     /// How long after opening aiming mode a second tap of the super key still counts as a double tap.
     private static let doubleTapInterval: TimeInterval = 0.4
 
@@ -539,6 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Diagnostics.note("aiming: nothing to aim at")
             return
         }
+        guard !keysBlockedBySecureInput(for: "aiming") else { return }
         let aimed = model.beginAiming()
         Diagnostics.note("aiming: begin at \(aimed.map { "\($0.appName) \($0.id)" } ?? "nil")")
         aimingKeys.begin()
@@ -1449,7 +1461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .closeWindow:
             closeSelectedWindow()
         case .search:
-            search?.toggle()
+            if search?.isOpen == true || !keysBlockedBySecureInput(for: "search") { search?.toggle() }
         case .openLauncher:
             noteLaunch()
             SystemLaunchers.open(store.prefs.launcher)
@@ -1542,6 +1554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func captureQuickMarkKey(title: String, subtitle: String, _ done: @escaping (Int) -> Void) {
         let grabber = quickMarkGrabber
         grabber.end()
+        guard !keysBlockedBySecureInput(for: "quick mark") else { return }
         toast?.showPrompt(title: title, subtitle: subtitle)
         // Only a safety net: the grab swallows every key, so it is not left on for ever if
         // something goes wrong, but the user is given all the time they need.
