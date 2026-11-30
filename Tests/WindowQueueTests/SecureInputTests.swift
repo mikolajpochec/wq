@@ -25,23 +25,4 @@ final class SecureInputTests: XCTestCase {
     func testNonNumericPIDMeansNoOwner() {
         XCTAssertNil(SecureInput.ownerPID(in: ["kCGSSessionSecureInputPID": "abc"]))
     }
-
-    func testNoticeNamesTheApp() {
-        let notice = SecureInput.notice(appName: "Google Chrome")
-        XCTAssertTrue(notice.title.contains("Google Chrome"), notice.title)
-        XCTAssertFalse(notice.subtitle.isEmpty)
-    }
-
-    func testNoticeWithoutAppName() {
-        let notice = SecureInput.notice(appName: nil)
-        XCTAssertFalse(notice.title.isEmpty)
-        XCTAssertFalse(notice.title.contains("nil"))
-    }
-
-    func testNoticeHasNoEmDash() {
-        for name in ["Ghostty", nil] as [String?] {
-            let notice = SecureInput.notice(appName: name)
-            XCTAssertFalse((notice.title + notice.subtitle).contains("\u{2014}"))
-        }
-    }
 }

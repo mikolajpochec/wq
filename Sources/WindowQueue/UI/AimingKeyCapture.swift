@@ -38,6 +38,7 @@ final class AimingKeyCapture {
     private let grabber = KeyboardGrabber()
 
     init() {
+        grabber.worksUnderSecureInput = true
         grabber.onKeyDown = { [weak self] event in
             self?.handle(event) ?? false
         }

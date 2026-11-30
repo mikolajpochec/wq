@@ -17,7 +17,8 @@ import CoreGraphics
 /// as long as aiming or a prompt was up. `onKeyDown` is therefore called on that thread: it must
 /// only read the event and hand real work to the main queue.
 final class KeyboardGrabber {
-    /// Return true to swallow the key press, false to let it through. Called on the tap thread.
+    /// Return true to swallow the key press, false to let it through. Called on the tap thread,
+    /// or on the main thread for a key read as a hot key under secure input.
     var onKeyDown: ((CGEvent) -> Bool)?
     /// The tap could not be created, or nothing happened for a long time.
     var onDismiss: (() -> Void)?
@@ -26,9 +27,15 @@ final class KeyboardGrabber {
     /// every other application. It closes itself if nothing happens.
     var idleTimeout: TimeInterval = 15
 
+    /// Keep reading keys while another app holds secure input, which hides them from the tap: they
+    /// then come in as hot keys (`SecureInputKeys`), on the main thread. Only for grabs that
+    /// swallow every key, since a hot key cannot be let through to the app in front.
+    var worksUnderSecureInput = false
+
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var idleTimer: Timer?
+    private var secureInputTimer: Timer?
 
     var isActive: Bool { tap != nil }
 
@@ -62,11 +69,23 @@ final class KeyboardGrabber {
         self.tap = tap
         self.source = source
         restartIdleTimer()
+
+        if worksUnderSecureInput {
+            followSecureInput()
+            // Secure input can come on while the grab is open (a terminal spotting a password
+            // prompt), so it is watched for as long as the grab lasts.
+            secureInputTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                self?.followSecureInput()
+            }
+        }
     }
 
     func end() {
         idleTimer?.invalidate()
         idleTimer = nil
+        secureInputTimer?.invalidate()
+        secureInputTimer = nil
+        SecureInputKeyRouter.shared.remove(self)
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -79,6 +98,29 @@ final class KeyboardGrabber {
         }
         tap = nil
         source = nil
+    }
+
+    /// Takes the keys as hot keys while secure input is on, and hands them back to the tap after.
+    private func followSecureInput() {
+        let router = SecureInputKeyRouter.shared
+        let owner = SecureInput.currentOwnerPID()
+        if owner != nil, !router.contains(self) {
+            Diagnostics.note("keys: secure input on (pid=\(owner ?? 0)), reading them as hot keys")
+            router.add(self) { [weak self] code, modifiers in self?.handleHotKey(code, modifiers) }
+        } else if owner == nil, router.contains(self) {
+            Diagnostics.note("keys: secure input off, back to the tap")
+            router.remove(self)
+        }
+    }
+
+    private func handleHotKey(_ code: UInt32, _ modifiers: UInt32) {
+        guard isActive else { return }
+        let characters = SecureInputKeys.characters(keyCode: code, carbonModifiers: modifiers)
+        guard let event = SecureInputKeys.keyDownEvent(keyCode: code, carbonModifiers: modifiers,
+                                                      characters: characters)
+        else { return }
+        restartIdleTimer()
+        _ = onKeyDown?(event)
     }
 
     private func restartIdleTimer() {

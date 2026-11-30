@@ -27,6 +27,7 @@ final class SearchController {
         self.dim = dim
         self.onAccept = onAccept
 
+        grabber.worksUnderSecureInput = true
         grabber.onKeyDown = { [weak self] event in self?.handle(event) ?? false }
         grabber.onDismiss = { [weak self] in self?.close() }
         // Typing is slower than picking with the arrows, so the finder waits longer before it
