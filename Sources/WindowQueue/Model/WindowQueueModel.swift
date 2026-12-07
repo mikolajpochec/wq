@@ -808,6 +808,10 @@ final class WindowQueueModel: ObservableObject {
     /// already selected — coming back to its app is still arriving at it.
     var onFocusFollowed: ((CGWindowID) -> Void)?
 
+    /// Called when the selected window closed and the selection passed to `successor`, the nearest
+    /// window on the same workspace, so the successor can be brought up as well.
+    var onSelectionInherited: ((_ successor: CGWindowID, _ closed: ManagedWindow) -> Void)?
+
     /// Called with the windows new to the queue after each merge (tabs taking another's place aside).
     var onWindowsArrived: (([ManagedWindow]) -> Void)?
 
@@ -1151,6 +1155,7 @@ final class WindowQueueModel: ObservableObject {
         guard let space = vanished.spaceID, space == currentSpaceID else { return }
         if let nearest = nearestWindow(on: space, to: vanished.id, in: previousOrder) {
             selectedID = nearest.id
+            onSelectionInherited?(nearest.id, vanished)
         } else {
             showEmptySlot(for: space)
         }

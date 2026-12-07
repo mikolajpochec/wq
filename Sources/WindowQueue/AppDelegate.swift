@@ -149,6 +149,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
         model.onFocusFollowed = { [weak self] id in self?.raiseLayoutOnceFocused(id) }
+        // A selected window closed some other way (its app's ⌘W, its close button): the window the
+        // selection passed to comes up, as with WindowQueue's own close. Only when the user was in
+        // the closed window's app; one closing in the background must not take the keyboard.
+        model.onSelectionInherited = { [weak self] successor, closed in
+            guard let self, RunningApps.frontmostPID == closed.pid else { return }
+            self.bringUpSuccessor(successor, of: closed)
+        }
         setUpTilePlaceholders()
         model.onWindowsArrived = { [weak self] windows in
             DispatchQueue.main.async { self?.placeLaunched(windows) }
@@ -2275,7 +2282,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                            workspaceIndex: model.workspaceNumber(of: window),
                            siblingCount: model.windows.count { $0.pid == window.pid })
 
-        if let successor { model.select(id: successor.id, announce: false) }
+        if let successor {
+            model.select(id: successor.id, announce: false)
+            // The window taking over is on the workspace in view, so bringing it up travels nowhere.
+            if onCurrentSpace { bringUpSuccessor(successor.id, of: window) }
+        }
         // Closing the last window here leaves an empty workspace, and macOS likes to answer that by
         // activating some other application — which, with switching-on-activate off, can carry us
         // somewhere else entirely. The user closed a window; they did not ask to travel.
@@ -2290,6 +2301,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.enumerator?.refresh()
             }
         }
+    }
+
+    /// Counts successor bring-ups asked for, so only the latest close's successor is brought up.
+    private var successorRequest = 0
+
+    /// Once `closed` is gone, focuses `successorID`, the window the selection passed to, unless macOS
+    /// focused another window itself (the queue follows that, raising its layout) or the user moved
+    /// on. Left to macOS, the keyboard stays with the closed window's app, often with no window at
+    /// all, and a layout the successor belongs to never comes up: its raise waits for that app.
+    private func bringUpSuccessor(_ successorID: CGWindowID, of closed: ManagedWindow) {
+        successorRequest &+= 1
+        let request = successorRequest
+        let start = Date()
+        var goneAt: Date?
+        func look() {
+            guard request == successorRequest,
+                  let successor = model.windows.first(where: { $0.id == successorID }) else { return }
+            let now = Date()
+            let onScreen = Self.windowExists(closed.id)
+            if !onScreen, goneAt == nil { goneAt = now }
+            let front = RunningApps.frontmostPID
+            let step = SuccessorBringUp.step(.init(
+                selectedID: model.selectedID, successorID: successorID, successorPID: successor.pid,
+                closedOnScreen: onScreen, sinceGone: goneAt.map { now.timeIntervalSince($0) },
+                elapsed: now.timeIntervalSince(start), frontmostPID: front,
+                frontFocusedID: front == successor.pid && WindowFocuser.isFocused(successor) ? successorID : nil))
+            switch step {
+            case .wait:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }
+            case .standDown:
+                return
+            case .bringUp:
+                guard model.aimingID == nil else { return }
+                Diagnostics.note("bring up \(successor.appName) id=\(successorID) after \(closed.id) closed")
+                focus(successor, warpCursor: false)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }
+    }
+
+    /// Whether the WindowServer still has the window, on any workspace.
+    private static func windowExists(_ id: CGWindowID) -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]] ?? []
+        return list.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }
     }
 
     /// - Parameter warpCursor: false when the focus came from the mouse, which is already where the

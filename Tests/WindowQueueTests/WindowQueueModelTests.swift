@@ -56,6 +56,34 @@ final class WindowQueueModelTests: XCTestCase {
         XCTAssertTrue([2, 4].contains(model.selectedID ?? 0))
     }
 
+    func testClosingSelectedWindowHandsItsSuccessorOver() {
+        let model = makeModel([window(1, space: 10), window(2, space: 10, pid: 2)], current: 10)
+        model.select(id: 1, announce: false)
+        var handed: [(CGWindowID, CGWindowID)] = []
+        model.onSelectionInherited = { successor, closed in handed.append((successor, closed.id)) }
+        model.reconcile(with: [window(2, space: 10, pid: 2)])
+        XCTAssertEqual(handed.map(\.0), [2])
+        XCTAssertEqual(handed.map(\.1), [1])
+    }
+
+    func testClosingAWindowThatIsNotSelectedHandsNothingOver() {
+        let model = makeModel([window(1, space: 10), window(2, space: 10), window(3, space: 20)], current: 10)
+        model.select(id: 1, announce: false)
+        var handed: [CGWindowID] = []
+        model.onSelectionInherited = { successor, _ in handed.append(successor) }
+        model.reconcile(with: [window(1, space: 10), window(3, space: 20)])
+        XCTAssertEqual(handed, [])
+    }
+
+    func testClosingTheLastWindowOfTheWorkspaceHandsNothingOver() {
+        let model = makeModel([window(1, space: 10), window(2, space: 20)], current: 10)
+        model.select(id: 1, announce: false)
+        var handed: [CGWindowID] = []
+        model.onSelectionInherited = { successor, _ in handed.append(successor) }
+        model.reconcile(with: [window(2, space: 20)])
+        XCTAssertEqual(handed, [])
+    }
+
     func testClosingWindowOnAnotherWorkspaceKeepsSelection() {
         let model = makeModel([window(1, space: 10), window(2, space: 20)], current: 10)
         model.select(id: 1, announce: false)
