@@ -360,6 +360,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.hoverFocus = hoverFocus
 
         aimingKeys.onKey = { [weak self] press in self?.handleAimingPress(press) }
+        aimingKeys.claimsKey = { [weak self] keyCode, flags in
+            guard let self else { return false }
+            return AimingKeyCapture.shortcut(keyCode: keyCode, flags: flags, prefs: self.store.prefs) != nil
+        }
         aimingKeys.onShortcut = { [weak self] keyCode, flags in
             guard let self else { return }
             let prefs = self.store.prefs
@@ -1333,7 +1337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 moveToEmptySpace()
                 return
             case _ where action.isMoveToMonitor:
-                moveWindows(toMonitor: action.moveMonitorIndex)
+                moveWindows(toMonitor: action.moveMonitorIndex, step: action.monitorStep)
                 return
             // Fullscreen hides every other window of its workspace, so several windows cannot each
             // be the one on top: the aim stays as it is and nothing happens.
