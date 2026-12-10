@@ -18,7 +18,8 @@ private struct ToastView: View {
             Text(subtitle)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                // One line, unless it was written as several.
+                .lineLimit(subtitle.components(separatedBy: "\n").count)
             }
             // Under the name: the words say which window it is, the picture shows what is in it.
             if let group {

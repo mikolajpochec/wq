@@ -474,6 +474,7 @@ struct SettingsView: View {
                         section("Monitors", actions: HotkeyAction.monitorActions)
                     }
                     aimBindings
+                    QuickMarksSection(store: store)
                 }
             }
         }

@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var enumerator: WindowEnumerator?
     private var strip: StripController?
     private var toast: ToastController?
-    private let quickMarks = QuickMarkStore()
+    private let quickMarks = QuickMarkStore.shared
     /// Waits for the key after a bind or jump shortcut.
     private let quickMarkGrabber = KeyboardGrabber()
     private lazy var tilingMenu = TilingMenuController(store: store)
@@ -1518,8 +1518,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let what = kind == .window ? "“\(window.displayTitle)”" : window.appName
         let bound = quickMarks.keys(for: window).map { KeyCombo.keyName(for: UInt32($0)) }
-        captureQuickMarkKey(title: "Press a key to bind \(what)",
-                            subtitle: bound.isEmpty ? "Esc cancels" : "Already on \(bound.joined(separator: " ")) · Esc cancels") { [weak self] keyCode in
+        var hints = quickMarks.marks.isEmpty ? "Esc cancels" : "⌫ unbinds a key · Esc cancels"
+        if !bound.isEmpty { hints = "Already on \(bound.joined(separator: " ")) · " + hints }
+        captureQuickMarkKey(.bind, title: "Press a key to bind \(what)", subtitle: hints) { [weak self] keyCode in
             guard let self else { return }
             let mark = QuickMark(kind: kind, window: window)
             self.quickMarks.set(mark, keyCode: keyCode)
@@ -1536,11 +1537,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                subtitle: "\(store.prefs.combo(for: .bindWindowKey).displayString) binds a window, \(store.prefs.combo(for: .bindAppKey).displayString) an app")
             return
         }
-        let list = quickMarks.marks.sorted { $0.key < $1.key }
-            .map { "\(KeyCombo.keyName(for: UInt32($0.key))) \($0.value.title)" }
-        captureQuickMarkKey(title: "Jump to…", subtitle: list.joined(separator: " · ") + " · Esc cancels") { [weak self] keyCode in
+        captureQuickMarkKey(.jump, title: "Jump to…", subtitle: quickMarkList(hints: "⌫ unbinds a key · Esc cancels")) { [weak self] keyCode in
             self?.jumpToQuickMark(keyCode: keyCode)
         }
+    }
+
+    /// Delete pressed at either prompt: the next bound key is freed. Works from the list of keys
+    /// rather than from a window, so one that is not open any more can be unbound too.
+    private func beginQuickUnbind() {
+        captureQuickMarkKey(.unbind, title: "Press a key to unbind it", subtitle: quickMarkList(hints: "Esc cancels")) { [weak self] keyCode in
+            guard let self, let mark = self.quickMarks.unbind(keyCode: keyCode) else { return }
+            Diagnostics.note("quick mark unbound key=\(keyCode) (\(mark.appName))")
+            self.toast?.showCentred(title: "\(KeyCombo.keyName(for: UInt32(keyCode))) is free",
+                                    subtitle: "“\(mark.title)” unbound")
+        }
+    }
+
+    /// Every bound key on a line of its own, and what else can be pressed on the last.
+    private func quickMarkList(hints: String) -> String {
+        let lines = quickMarks.marks.sorted { $0.key < $1.key }.map { key, mark in
+            let title = mark.title.count > 50 ? mark.title.prefix(49) + "…" : mark.title
+            return "\(KeyCombo.keyName(for: UInt32(key)))  \(title)"
+        }
+        return (lines + [hints]).joined(separator: "\n")
     }
 
     private func jumpToQuickMark(keyCode: Int) {
@@ -1568,7 +1587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Hands the next key press to `done`, swallowing it; Escape (or a while with nothing) cancels.
     /// Shows the prompt and waits for the key that answers it: the prompt stays up until a key is
     /// bound (or jumped to) or Esc gives up. A key that can't be bound keeps it waiting, saying so.
-    private func captureQuickMarkKey(title: String, subtitle: String, _ done: @escaping (Int) -> Void) {
+    private func captureQuickMarkKey(_ prompt: QuickMarkPrompt, title: String, subtitle: String, _ done: @escaping (Int) -> Void) {
         let grabber = quickMarkGrabber
         grabber.end()
         toast?.showPrompt(title: title, subtitle: subtitle)
@@ -1585,16 +1604,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // A key still repeating from the shortcut itself is not the answer.
             if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
             DispatchQueue.main.async {
-                if keyCode == QuickMarkStore.escapeKeyCode {
-                    grabber.end()
-                    self?.toast?.endPrompt()
-                } else if QuickMarkStore.isMarkable(keyCode: keyCode) {
-                    grabber.end()
-                    self?.toast?.endPrompt()
-                    done(keyCode)
-                } else {
-                    self?.toast?.showPrompt(title: title,
-                                            subtitle: "That key can't be bound: pick a letter, digit or symbol · Esc cancels")
+                // A press that was still on its way when the prompt got its answer.
+                guard let self, grabber.isActive else { return }
+                let answer = prompt.answer(keyCode: keyCode, marks: self.quickMarks.marks)
+                if answer == .refused {
+                    let pressed = KeyCombo.keyName(for: UInt32(keyCode))
+                    self.toast?.showPrompt(title: title, subtitle: prompt == .unbind
+                        ? "Nothing on \(pressed)\n" + subtitle
+                        : "That key can't be bound: pick a letter, digit or symbol · Esc cancels")
+                    return
+                }
+                grabber.end()
+                self.toast?.endPrompt()
+                switch answer {
+                case .key(let keyCode): done(keyCode)
+                case .startUnbinding: self.beginQuickUnbind()
+                case .cancel, .refused: break
                 }
             }
             return true

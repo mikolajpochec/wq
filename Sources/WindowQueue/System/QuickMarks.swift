@@ -80,11 +80,14 @@ struct QuickMark: Codable, Equatable {
 
 /// The marks, keyed by virtual key code, kept in their own defaults entry so the preferences file
 /// stays about preferences.
-final class QuickMarkStore {
+final class QuickMarkStore: ObservableObject {
+    /// The running app's marks, shared by the prompts and the settings.
+    static let shared = QuickMarkStore()
+
     private static let key = "quickMarks.v1"
     private let defaults: UserDefaults
 
-    private(set) var marks: [Int: QuickMark] = [:]
+    @Published private(set) var marks: [Int: QuickMark] = [:]
     /// Window ids, most recently focused first, for app marks to land where the user last was.
     private(set) var recent: [CGWindowID] = []
 
@@ -116,6 +119,14 @@ final class QuickMarkStore {
         }.keys.sorted()
     }
 
+    /// Takes whatever is on a key off it, open or not, and says what it was.
+    @discardableResult
+    func unbind(keyCode: Int) -> QuickMark? {
+        guard let mark = marks[keyCode] else { return nil }
+        set(nil, keyCode: keyCode)
+        return mark
+    }
+
     private func save() {
         let stored = Dictionary(uniqueKeysWithValues: marks.map { ("\($0.key)", $0.value) })
         if let data = try? JSONEncoder().encode(stored) { defaults.set(data, forKey: Self.key) }
@@ -123,10 +134,32 @@ final class QuickMarkStore {
 
     static let escapeKeyCode = kVK_Escape
 
-    /// Keys that cannot be a mark: Escape cancels and the rest are better left alone.
+    /// Keys that cannot be a mark: Escape cancels, Delete unbinds and the rest are better left alone.
     static func isMarkable(keyCode: Int) -> Bool {
         ![kVK_Escape, kVK_Return, kVK_Tab, kVK_Command, kVK_Shift, kVK_Option, kVK_Control,
           kVK_RightCommand, kVK_RightShift, kVK_RightOption, kVK_RightControl, kVK_Function,
-          kVK_CapsLock].contains(keyCode)
+          kVK_CapsLock, kVK_Delete].contains(keyCode)
+    }
+}
+
+/// What a key pressed at one of the quick mark prompts means.
+enum QuickMarkPrompt {
+    case bind, jump, unbind
+
+    enum Answer: Equatable {
+        case cancel
+        /// Carry on with this key.
+        case key(Int)
+        /// Ask which key to unbind instead.
+        case startUnbinding
+        /// Not a key this prompt can use: keep waiting.
+        case refused
+    }
+
+    func answer(keyCode: Int, marks: [Int: QuickMark]) -> Answer {
+        if keyCode == QuickMarkStore.escapeKeyCode { return .cancel }
+        if self == .unbind { return marks[keyCode] == nil ? .refused : .key(keyCode) }
+        if keyCode == kVK_Delete { return marks.isEmpty ? .refused : .startUnbinding }
+        return QuickMarkStore.isMarkable(keyCode: keyCode) ? .key(keyCode) : .refused
     }
 }

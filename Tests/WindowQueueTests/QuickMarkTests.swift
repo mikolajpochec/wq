@@ -44,4 +44,42 @@ final class QuickMarkTests: XCTestCase {
         XCTAssertEqual(store.keys(for: window(5, app: "A")), [0])
         defaults.removePersistentDomain(forName: "QuickMarkTests")
     }
+
+    func testUnbindingFreesTheKeyForGood() {
+        let defaults = UserDefaults(suiteName: "QuickMarkTests.unbind")!
+        defaults.removePersistentDomain(forName: "QuickMarkTests.unbind")
+        defer { defaults.removePersistentDomain(forName: "QuickMarkTests.unbind") }
+        let store = QuickMarkStore(defaults: defaults)
+        // Neither window is open: the store knows nothing of the queue.
+        store.set(QuickMark(kind: .window, window: window(1, app: "A")), keyCode: 18)
+        store.set(QuickMark(kind: .app, window: window(2, app: "B")), keyCode: 19)
+        XCTAssertEqual(store.unbind(keyCode: 18)?.appName, "A")
+        XCTAssertNil(store.unbind(keyCode: 18), "already free")
+        XCTAssertEqual(QuickMarkStore(defaults: defaults).marks.keys.sorted(), [19])
+    }
+
+    func testDeleteAtAPromptStartsUnbinding() {
+        let marks = [18: QuickMark(kind: .window, window: window(1, app: "A"))]
+        XCTAssertEqual(QuickMarkPrompt.jump.answer(keyCode: 51, marks: marks), .startUnbinding)
+        XCTAssertEqual(QuickMarkPrompt.bind.answer(keyCode: 51, marks: marks), .startUnbinding)
+        XCTAssertEqual(QuickMarkPrompt.bind.answer(keyCode: 51, marks: [:]), .refused, "nothing to unbind")
+    }
+
+    func testOrdinaryKeysAnswerBindAndJump() {
+        for prompt in [QuickMarkPrompt.bind, .jump] {
+            XCTAssertEqual(prompt.answer(keyCode: 19, marks: [:]), .key(19))
+            XCTAssertEqual(prompt.answer(keyCode: 53, marks: [:]), .cancel)
+            XCTAssertEqual(prompt.answer(keyCode: 36, marks: [:]), .refused)
+        }
+    }
+
+    func testOnlyBoundKeysCanBeUnbound() {
+        let mark = QuickMark(kind: .window, window: window(1, app: "A"))
+        XCTAssertEqual(QuickMarkPrompt.unbind.answer(keyCode: 18, marks: [18: mark]), .key(18))
+        XCTAssertEqual(QuickMarkPrompt.unbind.answer(keyCode: 19, marks: [18: mark]), .refused)
+        XCTAssertEqual(QuickMarkPrompt.unbind.answer(keyCode: 53, marks: [18: mark]), .cancel)
+        // Delete could be bound before it meant unbinding; it has to come off too.
+        XCTAssertEqual(QuickMarkPrompt.unbind.answer(keyCode: 51, marks: [51: mark]), .key(51))
+        XCTAssertEqual(QuickMarkPrompt.unbind.answer(keyCode: 51, marks: [18: mark]), .refused)
+    }
 }
