@@ -30,7 +30,7 @@ extension ShowcasedFeature {
             ]
         case .preferredSize:
             return [
-                "Resize a window to your liking, then keep its current width, height or ratio. Press \(model.combo(.preferredSize)), then W, H or R, or right-click its icon on the strip. You can do it for all of an app's windows too, and that is remembered.",
+                "Resize a window to your liking, then keep its current width, height or ratio. Press \(model.combo(.preferredSize)), then W, H or R, or right-click its icon on the strip. Set as many of them as you want. You can do it for all of an app's windows too, and that is remembered.",
                 "Tiling and \(model.combo(.declutter)) then aim for that size and share the rest among the other windows, getting as close as they can when there isn't room. Resize the window yourself whenever you like.",
             ]
         }

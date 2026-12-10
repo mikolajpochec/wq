@@ -246,6 +246,22 @@ final class TourSimTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, 288, accuracy: 2, "an even share again")
     }
 
+    func testWidthAndHeightAreKeptTogether() throws {
+        let sim = TourSim()
+        sim.animated = false
+        sim.reset(SimSetup(windows: [.safari, .notes]))
+        let area = CGRect(x: 0, y: 0, width: 600, height: 300)
+        let current = try XCTUnwrap(sim.frames(in: area)[1]).size
+        for key in [kVK_ANSI_W, kVK_ANSI_H] {
+            press(sim, kVK_ANSI_S, [.option, .control])
+            press(sim, key)
+        }
+        press(sim, kVK_ANSI_D, .option)
+        let kept = try XCTUnwrap(sim.frames(in: area)[1]).size
+        XCTAssertEqual(kept.width, current.width, accuracy: 2)
+        XCTAssertEqual(kept.height, current.height, accuracy: 2)
+    }
+
     func testThePreferredSizeShowcaseCanBeFinished() {
         let store = PreferencesStore()
         let model = TourModel(store: store) { model in ShowcasedFeature.allCases.map { $0.tip(model) } }

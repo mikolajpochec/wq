@@ -55,7 +55,8 @@ always-on-top strip showing that list, and workspace switching by number.
   among themselves. Each screen is done on its own, less the strip's room.
 - `⌃⌥S`, or right-clicking a window's icon on the strip and choosing Preferred Size, sets the **preferred
   size** of a window to the width (`W`), height (`H`) or ratio (`R`) it has now; `1`–`5` pick a common
-  ratio instead, and `0` none.
+  ratio instead, and `0` none. They add up, so a window can keep a width and a height at once; picking
+  a ticked one takes just that off.
   Tiling, declutter and moving to another monitor aim for it and share what is left among the other
   windows, getting as close as they can when there isn't room. You can still resize the window by hand.
   It lasts until the window closes; under **All … Windows** it goes for every window of the app and is

@@ -46,9 +46,90 @@ final class PreferredSizeTests: XCTestCase {
             let same = preferred.applied(to: size, within: area.size)
             XCTAssertEqual(same.width, size.width, accuracy: 0.01)
             XCTAssertEqual(same.height, size.height, accuracy: 0.01)
-            XCTAssertTrue(preferred.isMet(by: size))
-            XCTAssertFalse(preferred.isMet(by: CGSize(width: 900, height: 800)))
+            XCTAssertTrue(preferred.isMet(kind, by: size))
+            XCTAssertFalse(preferred.isMet(kind, by: CGSize(width: 900, height: 800)))
+            for other in PreferredSize.Kind.allCases where other != kind {
+                XCTAssertFalse(preferred.isMet(other, by: size), "only what is set")
+            }
         }
+    }
+
+    // MARK: - Together
+
+    func testWidthAndHeightAddUpInEitherOrder() {
+        let both = PreferredSize(width: 700, height: 600)
+        XCTAssertEqual(PreferredSize.width(700).adding(.height(600)), both)
+        XCTAssertEqual(PreferredSize.height(600).adding(.width(700)), both)
+        XCTAssertEqual(both.adding(.width(900)), PreferredSize(width: 900, height: 600), "a new width replaces only the width")
+        XCTAssertEqual(both.label, "700 × 600")
+        XCTAssertEqual(both.removing(.width), .height(600))
+        XCTAssertNil(PreferredSize.height(600).removing(.height), "nothing left")
+    }
+
+    func testRatioAddsUpWithOneSideAndWithBothWhenTheyAgree() {
+        XCTAssertEqual(PreferredSize.width(800).adding(.ratio(2)), PreferredSize(width: 800, ratio: 2))
+        XCTAssertEqual(PreferredSize.width(800).adding(.ratio(2)).label, "800 wide, 2.00")
+        XCTAssertEqual(PreferredSize(width: 800, height: 400).adding(.ratio(2)), PreferredSize(width: 800, height: 400, ratio: 2))
+    }
+
+    func testOfThreeThatCannotAllBeTheNewestWins() {
+        XCTAssertEqual(PreferredSize(width: 800, height: 600).adding(.ratio(2)), PreferredSize(width: 800, ratio: 2),
+                       "the width and the new ratio say the height")
+        XCTAssertEqual(PreferredSize(width: 800, ratio: 2).adding(.height(600)), PreferredSize(width: 800, height: 600))
+        XCTAssertEqual(PreferredSize(height: 600, ratio: 2).adding(.width(800)), PreferredSize(width: 800, height: 600))
+    }
+
+    func testPickingFromTheMenu() {
+        let size = CGSize(width: 700, height: 600)
+        typealias Choice = PreferredSize.Choice
+        let wide = Choice.current(.width).applied(to: nil, measured: size)
+        XCTAssertEqual(wide, .width(700))
+        let both = Choice.current(.height).applied(to: wide, measured: size)
+        XCTAssertEqual(both, PreferredSize(width: 700, height: 600))
+        XCTAssertEqual(Choice.without(.width).applied(to: both, measured: size), .height(600))
+        XCTAssertNil(Choice.without(.width).applied(to: wide, measured: size))
+        XCTAssertEqual(Choice.with(.ratio(1)).applied(to: wide, measured: size), PreferredSize(width: 700, ratio: 1))
+        XCTAssertNil(Choice.clear.applied(to: both, measured: size))
+        XCTAssertEqual(Choice.current(.height).applied(to: wide, measured: nil), wide, "nothing to read, nothing lost")
+    }
+
+    func testAFreeWindowGetsAllOfIt() {
+        let start = CGSize(width: 300, height: 300)
+        XCTAssertEqual(PreferredSize(width: 700, height: 600).applied(to: start, within: area.size), CGSize(width: 700, height: 600))
+        XCTAssertEqual(PreferredSize(width: 800, ratio: 2).applied(to: start, within: area.size), CGSize(width: 800, height: 400))
+        XCTAssertEqual(PreferredSize(height: 400, ratio: 2).applied(to: start, within: area.size), CGSize(width: 800, height: 400))
+        XCTAssertEqual(PreferredSize(width: 3200, height: 1600, ratio: 2).applied(to: start, within: area.size),
+                       CGSize(width: 1600, height: 800), "too big: smaller in the same shape")
+    }
+
+    func testTilingAimsForWidthAndHeightTogether() {
+        let frames = tile(columns(2), [PreferredSize(width: 1000, height: 700), nil])
+        XCTAssertEqual(frames[0].size, CGSize(width: 1000, height: 700))
+        XCTAssertEqual(frames[1], CGRect(x: 1000, y: 0, width: 600, height: 1000))
+        let rows = TileLayout.options(for: 2).first { $0.kind == "Rows" }!.frames
+        XCTAssertEqual(tile(rows, [PreferredSize(width: 1000, height: 700), nil])[0].size, CGSize(width: 1000, height: 700))
+    }
+
+    func testTilingAimsForASideAndARatioTogether() {
+        XCTAssertEqual(tile(columns(2), [PreferredSize(width: 1000, ratio: 2), nil]).map(\.size),
+                       [CGSize(width: 1000, height: 500), CGSize(width: 600, height: 1000)])
+        XCTAssertEqual(tile(columns(2), [PreferredSize(height: 500, ratio: 2), nil])[0].size, CGSize(width: 1000, height: 500))
+    }
+
+    func testDeclutterKeepsWidthAndHeightTogether() {
+        let frames = [CGRect(x: 0, y: 0, width: 1000, height: 700), area]
+        let out = Declutter.arrange(frames, in: area, gap: 0, preferred: [PreferredSize(width: 1000, height: 700), nil])
+        XCTAssertFalse(Declutter.overlaps(out))
+        XCTAssertEqual(out[0].size, CGSize(width: 1000, height: 700))
+    }
+
+    func testBothSurviveARestart() {
+        let name = "PreferredSizeTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let both = PreferredSize(width: 700, height: 600)
+        PreferredSizes(defaults: defaults).set(both, forApp: "a", windows: [])
+        XCTAssertEqual(PreferredSizes(defaults: defaults).appSize("a"), both)
     }
 
     // MARK: - Tiling

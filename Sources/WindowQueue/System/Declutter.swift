@@ -53,7 +53,7 @@ enum Declutter {
     /// The same for a window that prefers a size: one that had to be shrunk keeps its proportions.
     private static func fit(_ frame: CGRect, into cell: CGRect, preferred: PreferredSize?) -> CGRect {
         let plain = fit(frame, into: cell)
-        guard case .ratio = preferred, let preferred, plain.size != frame.size else { return plain }
+        guard let preferred, preferred.ratio != nil, plain.size != frame.size else { return plain }
         let size = preferred.box(in: plain.size)
         return fit(CGRect(x: frame.minX, y: frame.minY, width: size.width, height: size.height), into: cell)
     }

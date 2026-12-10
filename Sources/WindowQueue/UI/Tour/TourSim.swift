@@ -140,7 +140,7 @@ final class TourSim: ObservableObject {
     @Published private(set) var markPrompt: Flash?
     /// Quick marks: the window each key is bound to.
     @Published private(set) var marks: [Int: Int] = [:]
-    /// Preferred sizes, in shares of the desktop's free area.
+    /// Preferred sizes, as they would be on a desktop with a free area of `sizingDesk`.
     @Published private(set) var preferred: [Int: PreferredSize] = [:]
     @Published private(set) var done: Set<TourEvent> = []
 
@@ -154,6 +154,7 @@ final class TourSim: ObservableObject {
     private var markCapture: MarkCapture?
     var animated = true
 
+    private static let sizingDesk = CGRect(x: 0, y: 0, width: 560, height: 380)
     static let doubleTapInterval: TimeInterval = 0.4
 
     // MARK: - Setting up
@@ -349,11 +350,10 @@ final class TourSim: ObservableObject {
     }
 
     private func preferredSize(of id: Int, in area: CGRect) -> PreferredSize? {
-        switch preferred[id] {
-        case .width(let share): return .width((share * area.width).rounded())
-        case .height(let share): return .height((share * area.height).rounded())
-        case let size: return size
-        }
+        guard var size = preferred[id] else { return nil }
+        size.width = size.width.map { ($0 * area.width / Self.sizingDesk.width).rounded() }
+        size.height = size.height.map { ($0 * area.height / Self.sizingDesk.height).rounded() }
+        return size
     }
 
     private func fit(_ window: SimWindow, in box: CGRect) -> CGRect {
@@ -1083,21 +1083,21 @@ final class TourSim: ObservableObject {
     /// Takes the width, height or ratio the window has now, as the real menu does.
     private func setSize(_ keyCode: Int, of target: Int) {
         let name = window(target)?.name ?? "Window"
-        // Any desktop of about this shape will do: widths and heights are kept as shares of it.
-        let desk = CGRect(x: 0, y: 0, width: 560, height: 380)
-        guard let now = frames(in: desk, monitor: monitor(of: target))[target]?.size else { return }
+        guard let now = frames(in: Self.sizingDesk, monitor: monitor(of: target))[target]?.size else { return }
+        let kind: PreferredSize.Kind
         switch keyCode {
-        case kVK_ANSI_W: preferred[target] = .width(now.width / desk.width)
-        case kVK_ANSI_H: preferred[target] = .height(now.height / desk.height)
-        case kVK_ANSI_R: preferred[target] = .measured(.ratio, of: now)
+        case kVK_ANSI_W: kind = .width
+        case kVK_ANSI_H: kind = .height
+        case kVK_ANSI_R: kind = .ratio
         case kVK_ANSI_0:
             preferred[target] = nil
             flash(.note, "\(name): no preferred size")
             return
         default: return
         }
+        preferred[target] = (preferred[target] ?? PreferredSize()).adding(.measured(kind, of: now))
         done.insert(.sizedWindow)
-        flash(.note, "\(name) keeps this \(preferred[target]!.kind.title.lowercased())")
+        flash(.note, "\(name) keeps this \(kind.title.lowercased())")
     }
 
     /// Holds the prompt up until the mark's key comes, or for as long as the real one waits.

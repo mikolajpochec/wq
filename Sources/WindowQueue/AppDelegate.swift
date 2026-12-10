@@ -1825,12 +1825,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popUp(menu, beside: first, outcome: outcome)
     }
 
-    /// What was picked in the size menu: whatever a window measures now, or a size in itself.
-    private enum SizeChoice {
-        case current(PreferredSize.Kind)
-        case size(PreferredSize?)
-    }
-
     /// The choices of preferred size for these windows, then the same for all of their app's.
     private func addSizeItems(to menu: NSMenu, for windows: [ManagedWindow], keys: Bool, outcome: MenuOutcome) {
         guard let first = windows.first else { return }
@@ -1844,13 +1838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Several windows each keep the size they have themselves.
             var picked = Set<PreferredSize?>()
             for window in windows {
-                let size: PreferredSize?
-                switch choice {
-                case .size(let given): size = given
-                case .current(let kind):
-                    guard let now = measure(window) else { continue }
-                    size = .measured(kind, of: now)
-                }
+                let size = choice.applied(to: sizes.size(for: window), measured: measure(window))
                 sizes.set(size, forWindow: window.id, app: PreferredSizes.app(of: window))
                 picked.insert(size)
             }
@@ -1867,13 +1855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addSizeChoices(to: submenu, set: .some(sizes.appSize(app)), measured: measure(first),
                        keys: false, outcome: outcome) { [weak self] choice in
             guard let self else { return }
-            let size: PreferredSize?
-            switch choice {
-            case .size(let given): size = given
-            case .current(let kind):
-                guard let now = measure(first) else { return }
-                size = .measured(kind, of: now)
-            }
+            let size = choice.applied(to: sizes.appSize(app), measured: measure(first))
             let all = self.model.windows.filter { PreferredSizes.app(of: $0) == app }
             sizes.set(size, forApp: app, windows: all.map(\.id))
             self.preferredSizeSet(size, for: all, subtitle: "All \(first.appName) windows")
@@ -1886,8 +1868,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   - set: the size in force, named at the top; nil when the windows' differ.
     ///   - measured: the window's size now, shown on the items that take it.
     private func addSizeChoices(to menu: NSMenu, set: PreferredSize??, measured: CGSize?, keys: Bool,
-                                outcome: MenuOutcome, pick: @escaping (SizeChoice) -> Void) {
-        func add(_ title: String, key: String, ticked: Bool, _ choice: SizeChoice) {
+                                outcome: MenuOutcome, pick: @escaping (PreferredSize.Choice) -> Void) {
+        func add(_ title: String, key: String, ticked: Bool, _ choice: PreferredSize.Choice) {
             let item = MarkMenuItem(title: title) {
                 outcome.picked = true
                 pick(choice)
@@ -1901,24 +1883,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let size = set ?? nil
         if let size { menu.addItem(.sectionHeader(title: "Preferred: \(size.label)")) }
+        // They add up: each is ticked while it is set, and picking a ticked one takes it back off.
         for (kind, key) in zip(PreferredSize.Kind.allCases, ["w", "h", "r"]) {
-            let now = measured.map { " (\(PreferredSize.measured(kind, of: $0).text))" } ?? ""
-            let ticked = size.map { size in size.kind == kind && measured.map(size.isMet) == true } ?? false
-            add("Current \(kind.title)\(now)", key: key, ticked: ticked, .current(kind))
+            let now = measured.flatMap { PreferredSize.measured(kind, of: $0)[kind] }
+                .map { " (\(PreferredSize.text(kind, $0)))" } ?? ""
+            let ticked = measured.map { size?.isMet(kind, by: $0) == true } ?? false
+            add("Current \(kind.title)\(now)", key: key, ticked: ticked, ticked ? .without(kind) : .current(kind))
         }
         menu.addItem(.separator())
         for (index, ratio) in PreferredSize.commonRatios.enumerated() {
-            add(ratio.title, key: "\(index + 1)", ticked: size == ratio.size, .size(ratio.size))
+            let ticked = size?.ratio == ratio.size.ratio
+            add(ratio.title, key: "\(index + 1)", ticked: ticked, ticked ? .without(.ratio) : .with(ratio.size))
         }
         menu.addItem(.separator())
-        add("No Preferred Size", key: "0", ticked: set == .some(nil), .size(nil))
+        add("No Preferred Size", key: "0", ticked: set == .some(nil), .clear)
     }
 
     /// A new preferred size takes effect at once, and is said in a popup.
     private func preferredSizeSet(_ size: PreferredSize?, for windows: [ManagedWindow], mixed: Bool = false,
                                   subtitle: String) {
         Diagnostics.note("preferred size \(size?.label ?? "none") for \(windows.map(\.id))")
-        toastAfterMenu(title: size.map { mixed ? "Preferred \($0.kind.title.lowercased()) set" : "Preferred size: \($0.label)" } ?? "No preferred size",
+        toastAfterMenu(title: size.map { mixed ? "Preferred size set" : "Preferred size: \($0.label)" } ?? "No preferred size",
                        subtitle: subtitle)
         refitToPreferredSizes(windows)
     }
@@ -3139,14 +3124,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard words.count >= 3, let id = CGWindowID(words[1]),
                   let window = model.windows.first(where: { $0.id == id }) else { return }
             let kind = PreferredSize.Kind.allCases.first { $0.title.lowercased() == words[2] }
-            let size = kind.flatMap { PreferredSize.parse(words.count > 3 ? String(words[3]) : "", as: $0) }
-            guard size != nil || words[2] == "none" else { return }
+            let given = kind.flatMap { PreferredSize.parse(words.count > 3 ? String(words[3]) : "", as: $0) }
+            guard given != nil || words[2] == "none" else { return }
+            let choice = given.map(PreferredSize.Choice.with) ?? .clear
             let app = PreferredSizes.app(of: window)
             if words.last == "app" {
                 let all = model.windows.filter { PreferredSizes.app(of: $0) == app }
+                let size = choice.applied(to: PreferredSizes.shared.appSize(app), measured: nil)
                 PreferredSizes.shared.set(size, forApp: app, windows: all.map(\.id))
                 preferredSizeSet(size, for: all, subtitle: window.appName)
             } else {
+                let size = choice.applied(to: PreferredSizes.shared.size(for: window), measured: nil)
                 PreferredSizes.shared.set(size, forWindow: id, app: app)
                 preferredSizeSet(size, for: [window], subtitle: window.displayTitle)
             }

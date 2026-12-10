@@ -2,15 +2,20 @@ import Combine
 import CoreGraphics
 import Foundation
 
-/// What a window should measure where there is room for it: a width, a height or a shape.
+/// What a window should measure where there is room for it: a width, a height, a shape, or any of
+/// those together.
 ///
 /// It is an aim, not a limit. The user resizes the window freely; tiling, decluttering and moving
 /// to another monitor give it this size as far as the other windows can make room.
-enum PreferredSize: Codable, Hashable {
-    case width(CGFloat)
-    case height(CGFloat)
+struct PreferredSize: Codable, Hashable {
+    var width: CGFloat?
+    var height: CGFloat?
     /// Width over height.
-    case ratio(CGFloat)
+    var ratio: CGFloat?
+
+    static func width(_ points: CGFloat) -> PreferredSize { PreferredSize(width: points) }
+    static func height(_ points: CGFloat) -> PreferredSize { PreferredSize(height: points) }
+    static func ratio(_ ratio: CGFloat) -> PreferredSize { PreferredSize(ratio: ratio) }
 
     enum Kind: CaseIterable {
         case width, height, ratio
@@ -24,11 +29,20 @@ enum PreferredSize: Codable, Hashable {
         }
     }
 
-    var kind: Kind {
-        switch self {
-        case .width: return .width
-        case .height: return .height
-        case .ratio: return .ratio
+    subscript(kind: Kind) -> CGFloat? {
+        get {
+            switch kind {
+            case .width: return width
+            case .height: return height
+            case .ratio: return ratio
+            }
+        }
+        set {
+            switch kind {
+            case .width: width = newValue
+            case .height: height = newValue
+            case .ratio: ratio = newValue
+            }
         }
     }
 
@@ -55,60 +69,114 @@ enum PreferredSize: Codable, Hashable {
         return .ratio(across / down)
     }
 
-    /// The value as `parse` reads it.
-    var text: String {
-        switch self {
-        case .width(let points), .height(let points): return "\(Int(points.rounded()))"
-        case .ratio(let ratio):
-            return Self.commonRatios.first { $0.size == self }?.title.replacingOccurrences(of: "∶", with: ":")
-                ?? String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), ratio)
-        }
-    }
-
-    /// "1200 wide", "16:9".
-    var label: String {
-        switch self {
-        case .width: return "\(text) wide"
-        case .height: return "\(text) high"
-        case .ratio: return text
-        }
-    }
-
-    /// The same kind of measure, taken from a window of this size.
+    /// One measure of a window of this size, as a preference.
     static func measured(_ kind: Kind, of size: CGSize) -> PreferredSize {
         switch kind {
         case .width: return .width(size.width)
         case .height: return .height(size.height)
-        case .ratio: return .ratio(size.width / Swift.max(size.height, 1))
+        case .ratio: return .ratio(size.width / max(size.height, 1))
         }
     }
 
-    /// Whether a window of this size is as preferred already, near enough.
-    func isMet(by size: CGSize) -> Bool {
-        switch self {
-        case .width(let width): return abs(size.width - width) <= 2
-        case .height(let height): return abs(size.height - height) <= 2
-        case .ratio(let ratio): return abs(size.width / Swift.max(size.height, 1) / ratio - 1) < 0.01
+    // MARK: Adding up
+
+    /// Both preferences together. Where a width, a height and a ratio cannot all be had, `other`,
+    /// the newer, wins: a new ratio takes the height's place, a new width or height the ratio's.
+    func adding(_ other: PreferredSize) -> PreferredSize {
+        var sum = PreferredSize(width: other.width ?? width, height: other.height ?? height, ratio: other.ratio ?? ratio)
+        if let width = sum.width, let height = sum.height, let ratio = sum.ratio,
+           abs(width / max(height, 1) / ratio - 1) >= 0.01 {
+            if other.ratio == nil {
+                sum.ratio = nil
+            } else if other.height == nil {
+                sum.height = nil
+            } else {
+                sum.width = nil
+            }
+        }
+        return sum
+    }
+
+    /// What is left without one of the measures; nil when that is nothing.
+    func removing(_ kind: Kind) -> PreferredSize? {
+        var rest = self
+        rest[kind] = nil
+        return rest == PreferredSize() ? nil : rest
+    }
+
+    /// A pick in the size menu.
+    enum Choice {
+        /// Whatever the window measures now.
+        case current(Kind)
+        case with(PreferredSize)
+        case without(Kind)
+        case clear
+
+        /// The preferred size after the pick.
+        func applied(to size: PreferredSize?, measured: CGSize?) -> PreferredSize? {
+            switch self {
+            case .current(let kind):
+                guard let measured else { return size }
+                return (size ?? PreferredSize()).adding(.measured(kind, of: measured))
+            case .with(let more): return (size ?? PreferredSize()).adding(more)
+            case .without(let kind): return size?.removing(kind)
+            case .clear: return nil
+            }
         }
     }
+
+    // MARK: In words
+
+    /// A value as `parse` reads it.
+    static func text(_ kind: Kind, _ value: CGFloat) -> String {
+        guard kind == .ratio else { return "\(Int(value.rounded()))" }
+        return commonRatios.first { $0.size.ratio == value }?.title.replacingOccurrences(of: "∶", with: ":")
+            ?? String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    /// "1200 wide", "1200 × 800", "1200 wide, 16:9".
+    var label: String {
+        let across = width.map { Self.text(.width, $0) }, down = height.map { Self.text(.height, $0) }
+        var parts: [String] = []
+        if let across, let down {
+            parts.append("\(across) × \(down)")
+        } else if let across {
+            parts.append("\(across) wide")
+        } else if let down {
+            parts.append("\(down) high")
+        }
+        if let ratio { parts.append(Self.text(.ratio, ratio)) }
+        return parts.joined(separator: ", ")
+    }
+
+    // MARK: Applying
+
+    /// Whether this measure is set and a window of this size has it already, near enough.
+    func isMet(_ kind: Kind, by size: CGSize) -> Bool {
+        switch kind {
+        case .width: return width.map { abs(size.width - $0) <= 2 } ?? false
+        case .height: return height.map { abs(size.height - $0) <= 2 } ?? false
+        case .ratio: return ratio.map { abs(size.width / max(size.height, 1) / $0 - 1) < 0.01 } ?? false
+        }
+    }
+
+    /// The width that is set, or that the height and the ratio come to.
+    private var fullWidth: CGFloat? { width ?? ratio.flatMap { ratio in height.map { $0 * ratio } } }
+    /// The height that is set, or that the width and the ratio come to.
+    private var fullHeight: CGFloat? { height ?? ratio.flatMap { ratio in width.map { $0 / ratio } } }
 
     /// The most of `room` a window with this preference takes up.
     func box(in room: CGSize) -> CGSize {
-        switch self {
-        case .width(let width): return CGSize(width: min(width, room.width), height: room.height)
-        case .height(let height): return CGSize(width: room.width, height: min(height, room.height))
-        case .ratio(let ratio):
-            return CGSize(width: min(room.width, room.height * ratio), height: min(room.height, room.width / ratio))
-        }
+        let size = CGSize(width: min(fullWidth ?? room.width, room.width), height: min(fullHeight ?? room.height, room.height))
+        guard let ratio else { return size }
+        return CGSize(width: min(size.width, size.height * ratio), height: min(size.height, size.width / ratio))
     }
 
     /// A free-standing window's size with the preference met, as far as `area` allows.
     func applied(to size: CGSize, within area: CGSize) -> CGSize {
-        switch self {
-        case .width(let width): return CGSize(width: min(width, area.width), height: min(size.height, area.height))
-        case .height(let height): return CGSize(width: min(size.width, area.width), height: min(height, area.height))
-        case .ratio(let ratio): return box(in: CGSize(width: min(size.width, area.width), height: min(size.width / ratio, area.height)))
-        }
+        let width = fullWidth ?? size.width
+        let height = fullHeight ?? ratio.map { width / $0 } ?? size.height
+        return box(in: CGSize(width: min(width, area.width), height: min(height, area.height)))
     }
 
     /// The same for a frame in Cocoa screen coordinates: its top left corner stays where it was,
@@ -123,12 +191,13 @@ enum PreferredSize: Codable, Hashable {
     /// those the window accepts.
     func range(_ hard: ClosedRange<CGFloat>, horizontal: Bool, across: CGFloat) -> ClosedRange<CGFloat> {
         func clamp(_ value: CGFloat) -> CGFloat { min(max(value, hard.lowerBound), hard.upperBound) }
-        switch self {
-        case .width(let width) where horizontal: return clamp(width)...clamp(width)
-        case .height(let height) where !horizontal: return clamp(height)...clamp(height)
-        case .ratio(let ratio): return hard.lowerBound...clamp(horizontal ? across * ratio : across / ratio)
-        default: return hard
+        // In its shape the window has no use for more than this.
+        let cap = ratio.map { horizontal ? across * $0 : across / $0 }
+        if let aim = horizontal ? fullWidth : fullHeight {
+            let extent = clamp(min(aim, cap ?? aim))
+            return extent...extent
         }
+        return cap.map { hard.lowerBound...clamp($0) } ?? hard
     }
 }
 
