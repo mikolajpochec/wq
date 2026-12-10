@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.3 (2026-12-10)
+
+- **Faster workspace switching.** super+1…9 now uses macOS's own “Switch to Desktop N” shortcut, the one ⌃1…⌃9 triggers, so the slide starts as soon as you press the keys: about 0.2 s sooner than before. It works even if that shortcut is off in System Settings. Workspaces past 9 still get there the old way.
+
 ## 1.6.2 (2026-11-30)
 
 - **Shortcuts keep working next to password fields.** Aiming, the quick-mark prompt and search now work while another app has secure input on: a password or 2-step verification field in a browser, or a terminal's secure keyboard entry (Ghostty, for example, turns it on by itself at password prompts). Before, they opened but heard no keys, so WindowQueue's shortcuts seemed to stop working at random.
