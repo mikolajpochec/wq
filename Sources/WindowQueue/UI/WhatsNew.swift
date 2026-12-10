@@ -76,14 +76,20 @@ struct WhatsNewView: View {
     /// The width; the height follows the content (`fittingSize`), so nothing is left empty.
     static let width: CGFloat = 760
     private static let margin: CGFloat = 32
-    /// The pretend desk: the column's full width, only as tall as a row of monitors needs.
-    static let deskSize = CGSize(width: width - 2 * margin, height: 330)
+    private let deskSize: CGSize
+
+    /// The pretend desk for features tried on this many monitors each: the column's full width, and
+    /// the same height on every page. A row of monitors needs little; a single one is shown whole.
+    static func deskSize(monitors: [Int]) -> CGSize {
+        CGSize(width: width - 2 * margin, height: monitors.contains(1) ? SimDesktopView.size.height : 330)
+    }
 
     init(model: TourModel, features: [ShowcasedFeature], close: @escaping () -> Void = {}) {
         self.model = model
         self.sim = model.sim
         self.features = features
         self.close = close
+        deskSize = Self.deskSize(monitors: features.map { $0.tip(model).setup.monitorCount })
     }
 
     private var feature: ShowcasedFeature? { features[safe: model.tipIndex] }
@@ -206,7 +212,8 @@ struct WhatsNewView: View {
     private var desktop: some View {
         VStack(spacing: 8) {
             SimDesktopView(sim: sim, prefs: model.prefs, onClick: { model.click($0) }, onDragStart: { model.takeOver() },
-                           frameSize: Self.deskSize)
+                           frameSize: CGSize(width: sim.monitorCount > 1 ? deskSize.width : SimDesktopView.size.width,
+                                             height: deskSize.height))
                 .overlay(alignment: .topLeading) {
                     if model.demoPlaying {
                         Label("PREVIEW", systemImage: "play.fill")
@@ -252,7 +259,7 @@ struct WhatsNewView: View {
                     Button("Watch Preview") { model.playDemo() }.controlSize(.small)
                 }
             }
-            .frame(width: Self.deskSize.width)
+            .frame(width: deskSize.width)
         }
     }
 }

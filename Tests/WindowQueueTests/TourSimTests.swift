@@ -256,6 +256,21 @@ final class TourSimTests: XCTestCase {
         XCTAssertTrue(tip.isDone(model.sim.done), "\(model.sim.done)")
     }
 
+    func testWhatsNewShowsEveryFeaturesDesktopWhole() {
+        let model = TourModel(store: PreferencesStore()) { _ in [] }
+        let counts = ShowcasedFeature.allCases.map { $0.tip(model).setup.monitorCount }
+        for shown in [counts] + counts.map({ [$0] }) {
+            let desk = WhatsNewView.deskSize(monitors: shown)
+            XCTAssertLessThanOrEqual(desk.width, WhatsNewView.width - 64)
+            for count in shown {
+                let scale = SimDesktopView.screenScale(monitors: count, in: desk)
+                XCTAssertLessThanOrEqual(SimDesktopView.size.height * scale, desk.height, "\(count) monitors in \(desk)")
+                XCTAssertLessThanOrEqual(SimDesktopView.size.width * scale * CGFloat(count), desk.width)
+            }
+        }
+        XCTAssertEqual(SimDesktopView.screenScale(monitors: 1, in: SimDesktopView.size), 1, "the tour's own stays as it is")
+    }
+
     func testMonitorBracketsStepLeftAndRightAndCarryTheWindow() {
         let sim = TourSim()
         sim.animated = false

@@ -18,12 +18,20 @@ struct SimDesktopView: View {
     var frameSize: CGSize = SimDesktopView.size
     private static let pairScale: CGFloat = 0.465
 
+    /// How much each monitor's screen is scaled down by to fit a desk of this size.
+    static func screenScale(monitors: Int, in frame: CGSize) -> CGFloat {
+        guard monitors > 1 else { return min(1, frame.width / size.width, frame.height / size.height) }
+        // Two keep the old size; more are shrunk to fit side by side (bezel 8, gaps 14).
+        let count = CGFloat(monitors)
+        return min(pairScale, ((frame.width - 14 * (count - 1)) / count - 12) / size.width)
+    }
+
     var body: some View {
         ZStack {
             if sim.monitorCount > 1 {
                 monitors
             } else {
-                screen(0)
+                screen(0).scaleEffect(Self.screenScale(monitors: 1, in: frameSize))
             }
             flashes
         }
@@ -38,9 +46,7 @@ struct SimDesktopView: View {
 
     /// Two or three monitors on a desk, each its own screen at a smaller scale.
     private var monitors: some View {
-        // Two keep the old size; more are shrunk to fit side by side (bezel 8, gaps 14).
-        let count = CGFloat(sim.monitorCount)
-        let scale = min(Self.pairScale, ((frameSize.width - 14 * (count - 1)) / count - 12) / Self.size.width)
+        let scale = Self.screenScale(monitors: sim.monitorCount, in: frameSize)
         return ZStack {
             LinearGradient(colors: [Color(white: 0.2), Color(white: 0.12)], startPoint: .top, endPoint: .bottom)
             HStack(alignment: .bottom, spacing: 14) {
