@@ -37,6 +37,20 @@ final class PreferredSizeTests: XCTestCase {
         XCTAssertEqual(PreferredSize.ratio(0.5).applied(to: size, within: room), CGSize(width: 500, height: 1000))
     }
 
+    func testTheCurrentSizeTakenAsPreferredChangesNothing() {
+        let size = CGSize(width: 1234, height: 567)
+        XCTAssertEqual(PreferredSize.measured(.width, of: size), .width(1234))
+        XCTAssertEqual(PreferredSize.measured(.height, of: size), .height(567))
+        for kind in PreferredSize.Kind.allCases {
+            let preferred = PreferredSize.measured(kind, of: size)
+            let same = preferred.applied(to: size, within: area.size)
+            XCTAssertEqual(same.width, size.width, accuracy: 0.01)
+            XCTAssertEqual(same.height, size.height, accuracy: 0.01)
+            XCTAssertTrue(preferred.isMet(by: size))
+            XCTAssertFalse(preferred.isMet(by: CGSize(width: 900, height: 800)))
+        }
+    }
+
     // MARK: - Tiling
 
     func testColumnTakesThePreferredWidthAndTheOthersShareTheRest() {

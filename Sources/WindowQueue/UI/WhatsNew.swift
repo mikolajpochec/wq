@@ -30,7 +30,7 @@ extension ShowcasedFeature {
             ]
         case .preferredSize:
             return [
-                "Give a window the width, height or ratio you like it at: press \(model.combo(.preferredSize)), then W, H or R, or right-click its icon on the strip. You can do it for all of an app's windows too, and that is remembered.",
+                "Resize a window to your liking, then keep its current width, height or ratio. Press \(model.combo(.preferredSize)), then W, H or R, or right-click its icon on the strip. You can do it for all of an app's windows too, and that is remembered.",
                 "Tiling and \(model.combo(.declutter)) then aim for that size and share the rest among the other windows, getting as close as they can when there isn't room. Resize the window yourself whenever you like.",
             ]
         }
@@ -57,10 +57,9 @@ extension ShowcasedFeature {
                            goals: [.init(keys: size, event: .sizedWindow), .init(keys: declutter, event: .decluttered)],
                            text: "\(size) sets a window's preferred size; tiling and declutter aim for it.",
                            hint: "\(size) then W, H or R, and \(declutter)",
-                           setup: SimSetup(windows: [.safari, .notes, .terminal], tiled: [1, 2, 3]),
-                           preview: [.wait(1), .action(.preferredSize), .wait(1.4), .press(kVK_ANSI_W), .wait(1.8),
-                                     .action(.cycleNext), .wait(0.9), .action(.preferredSize), .wait(1.2),
-                                     .press(kVK_ANSI_H), .wait(1.8), .action(.declutter), .wait(2)])
+                           setup: SimSetup(windows: [.safari, .notes, .terminal]),
+                           preview: [.wait(1), .action(.preferredSize), .wait(1.6), .press(kVK_ANSI_W), .wait(1.8),
+                                     .action(.declutter), .wait(2.5)])
         }
     }
 }

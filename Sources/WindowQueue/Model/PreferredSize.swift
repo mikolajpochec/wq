@@ -36,7 +36,7 @@ enum PreferredSize: Codable, Hashable {
     static let commonRatios: [(title: String, size: PreferredSize)] =
         [(16, 9), (3, 2), (4, 3), (1, 1), (9, 16)].map { ("\($0)∶\($1)", .ratio(CGFloat($0) / CGFloat($1))) }
 
-    /// Reads what the user typed: points for a width or height, `16:9` or `1.5` for a ratio.
+    /// Reads a value as text, for the debug command: points for a width or height, `16:9` or `1.5` for a ratio.
     static func parse(_ text: String, as kind: Kind) -> PreferredSize? {
         var text = text.lowercased().filter { !$0.isWhitespace }.replacingOccurrences(of: ",", with: ".")
         func number(_ text: Substring) -> CGFloat? {
@@ -80,6 +80,15 @@ enum PreferredSize: Codable, Hashable {
         case .width: return .width(size.width)
         case .height: return .height(size.height)
         case .ratio: return .ratio(size.width / Swift.max(size.height, 1))
+        }
+    }
+
+    /// Whether a window of this size is as preferred already, near enough.
+    func isMet(by size: CGSize) -> Bool {
+        switch self {
+        case .width(let width): return abs(size.width - width) <= 2
+        case .height(let height): return abs(size.height - height) <= 2
+        case .ratio(let ratio): return abs(size.width / Swift.max(size.height, 1) / ratio - 1) < 0.01
         }
     }
 

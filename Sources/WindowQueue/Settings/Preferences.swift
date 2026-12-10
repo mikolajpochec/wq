@@ -274,7 +274,7 @@ enum HotkeyAction: String, Codable, CaseIterable, Identifiable {
         case .moveToEmptySpace: return "Move window to the nearest empty workspace"
         case .labelWindow: return "Name or colour the window, or every aimed one (then 1–9 picks a colour, N names)"
         case .cycleWindowColour: return "Give the window, or every aimed one, the next colour"
-        case .preferredSize: return "Set the window's preferred size (then W width, H height, R ratio)"
+        case .preferredSize: return "Set the window's preferred size (then W, H or R for its current width, height or ratio)"
         case .bindWindowKey: return "Bind the window to a key (then press the key)"
         case .bindAppKey: return "Bind the app to a key (then press the key)"
         case .jumpToKey: return "Jump to a bound window or app (then press its key)"

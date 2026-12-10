@@ -1077,16 +1077,19 @@ final class TourSim: ObservableObject {
 
     private func beginSize() {
         guard let target = takeTarget() else { return }
-        awaitMarkKey(.size(target), prompt: "\(window(target)?.name ?? "Window"): W width · H height · R ratio · 0 none")
+        awaitMarkKey(.size(target), prompt: "\(window(target)?.name ?? "Window") keeps its… W width · H height · R ratio · 0 none")
     }
 
-    /// The real menu asks how wide or high; here it is a size that shows.
+    /// Takes the width, height or ratio the window has now, as the real menu does.
     private func setSize(_ keyCode: Int, of target: Int) {
         let name = window(target)?.name ?? "Window"
+        // Any desktop of about this shape will do: widths and heights are kept as shares of it.
+        let desk = CGRect(x: 0, y: 0, width: 560, height: 380)
+        guard let now = frames(in: desk, monitor: monitor(of: target))[target]?.size else { return }
         switch keyCode {
-        case kVK_ANSI_W: preferred[target] = .width(0.64)
-        case kVK_ANSI_H: preferred[target] = .height(0.64)
-        case kVK_ANSI_R: preferred[target] = .ratio(1)
+        case kVK_ANSI_W: preferred[target] = .width(now.width / desk.width)
+        case kVK_ANSI_H: preferred[target] = .height(now.height / desk.height)
+        case kVK_ANSI_R: preferred[target] = .measured(.ratio, of: now)
         case kVK_ANSI_0:
             preferred[target] = nil
             flash(.note, "\(name): no preferred size")
@@ -1094,7 +1097,7 @@ final class TourSim: ObservableObject {
         default: return
         }
         done.insert(.sizedWindow)
-        flash(.note, "\(name) now prefers that \(preferred[target]!.kind.title.lowercased())")
+        flash(.note, "\(name) keeps this \(preferred[target]!.kind.title.lowercased())")
     }
 
     /// Holds the prompt up until the mark's key comes, or for as long as the real one waits.

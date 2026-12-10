@@ -227,23 +227,23 @@ final class TourSimTests: XCTestCase {
         XCTAssertTrue(ShowcasedFeature.unseen(in: again.seenNewFeatures).isEmpty, "the flag survives a save")
     }
 
-    func testAPreferredSizeIsSetWithTheKeyAfterTheShortcutAndTilingAimsForIt() throws {
+    func testTheKeyAfterTheSizeShortcutKeepsTheCurrentWidth() throws {
         let sim = TourSim()
         sim.animated = false
-        sim.reset(SimSetup(windows: [.safari, .notes], tiled: [1, 2]))
+        sim.reset(SimSetup(windows: [.safari, .notes]))
         let area = CGRect(x: 0, y: 0, width: 600, height: 300)
-        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, 294)
+        let current = try XCTUnwrap(sim.frames(in: area)[1]).width
         press(sim, kVK_ANSI_S, [.option, .control])
         XCTAssertNotNil(sim.markPrompt)
         XCTAssertFalse(sim.done.contains(.sizedWindow), "not before one is picked")
         press(sim, kVK_ANSI_W)
         XCTAssertTrue(sim.done.contains(.sizedWindow))
-        let wide = sim.frames(in: area)
-        XCTAssertGreaterThan(try XCTUnwrap(wide[1]).width, 350)
-        XCTAssertLessThan(try XCTUnwrap(wide[2]).width, 250)
+        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, current, accuracy: 2, "nothing moves yet")
+        press(sim, kVK_ANSI_D, .option)
+        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, current, accuracy: 2, "decluttering keeps it")
         press(sim, kVK_ANSI_S, [.option, .control])
         press(sim, kVK_ANSI_0)
-        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, 294)
+        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, 288, accuracy: 2, "an even share again")
     }
 
     func testThePreferredSizeShowcaseCanBeFinished() {
