@@ -3062,8 +3062,16 @@ Setting `spaceSwitchMethod` (default `privateAPI`):
 | Method | Description for the user | Behaviour |
 |---|---|---|
 | `focusWindow` | "Focus a window on that workspace (recommended)" | focus a window from the target workspace; if there is none – carrier jump; if unavailable – system shortcut |
-| `systemShortcut` | "Send macOS ⌃1…⌃9 shortcut" (requires enabling the "Switch to Desktop N" shortcuts) | only the ⌃N shortcut (N ≤ 9) |
-| `privateAPI` | "Carry an invisible window there" (works for empty workspaces and above 9) | carrier jump; if unavailable – the ⌃N shortcut |
+| `systemShortcut` | "Send macOS ⌃1…⌃9 shortcut" | only the Mission Control "Switch to Desktop N" shortcut (N ≤ 9) |
+| `privateAPI` | "Fastest available (recommended)" | the "Switch to Desktop N" shortcut for N ≤ 9; above 9 or if it cannot be posted – carrier jump |
+
+"Switch to Desktop N" shortcut: symbolic hot key 117+N (118…126). The press posted is the combo
+the user bound it to (`CGSGetSymbolicHotKeyValue`), ⌃N when unknown. A shortcut that is off in
+System Settings is switched on for the press and off again 0.3 s later. The Dock starts the slide
+on the press, so this arrives about 0.2 s sooner than the carrier (measured 2026-12-10: ~280 ms
+vs ~500 ms from the request to `activeSpaceDidChange`), which first waits 0.1 s for the carrier
+to land on the target and then for WindowQueue's activation to be followed by the Dock. The
+shortcut also sets the "heading" (`destination`) like a carrier jump does.
 
 "Window to focus" for `focusWindow`: among the non-minimized queue windows on the target workspace
 – the selected one, if it lies there, otherwise the first in queue order. It becomes selected and
@@ -3662,14 +3670,14 @@ Common form elements:
    - Picker **"Workspace switching"** (`spaceSwitchMethod`), three items:
      - "Focus a window on that workspace (recommended)" (`focusWindow`),
      - "Send macOS ⌃1…⌃9 shortcut" (`systemShortcut`),
-     - "Carry an invisible window there" (`privateAPI`) — **the default**, even though the
-       "recommended" label is next to the first one.
+     - "Fastest available (recommended)" (`privateAPI`) — **the default**.
    - Below the picker a caption depending on the selected method:
      - focusWindow: activates the first queue window on the target workspace (the system scrolls
        there by itself); a workspace without windows is reached by moving an invisible window there;
-     - systemShortcut: requires the "Switch to Desktop N" shortcuts to be enabled in System Settings;
-     - privateAPI: moves an invisible WindowQueue window to that workspace and brings it to the front;
-       works for empty workspaces and above 9.
+     - systemShortcut: presses Mission Control's "Switch to Desktop N" shortcut (switched on for the
+       press if it is off in System Settings); workspaces 1–9 only;
+     - privateAPI: presses that shortcut for workspaces 1–9; above 9, or if that fails, moves an
+       invisible WindowQueue window to the workspace and brings it to the front.
    - If workspace support is unavailable (the private spaces API could not be loaded),
      an orange message below: "Workspace support is unavailable on this macOS
      version: … Workspace switching and per-workspace scope are disabled." Note: the controls are not
@@ -3822,7 +3830,7 @@ The keys are the exact field names in the stored JSON. "UI" = whether there is a
 |---|---|---|---|---|---|
 | `scope` | enum str | `global` | `global`, `currentSpace` | General › Queue | Queue scope: `currentSpace` limits the visible part of the queue (strip, cycling, window finder) to windows of the current workspace; when the current workspace is unknown, it behaves like `global`. The order of the full queue does not change. |
 | `superModifier` | enum str | `option` | `option`, `control`, `command`, `controlOption`, `commandOption` | Shortcuts | The "super" modifier: the base of the default shortcuts and the key whose bare tap opens aiming mode (see the shortcut model). |
-| `spaceSwitchMethod` | enum str | `privateAPI` | `focusWindow`, `systemShortcut`, `privateAPI` | General › Workspaces | Strategy for switching to workspace N. `focusWindow`: focus the first window from the queue on N; if there is none — move the app's own invisible window there; if that is not possible — the system shortcut ⌃N. `systemShortcut`: ⌃N only. `privateAPI`: invisible window, ⌃N as fallback. In all cases, after a moment it is checked whether the switch happened, and the remaining methods are tried. |
+| `spaceSwitchMethod` | enum str | `privateAPI` | `focusWindow`, `systemShortcut`, `privateAPI` | General › Workspaces | Strategy for switching to workspace N. `focusWindow`: focus the first window from the queue on N; if there is none — move the app's own invisible window there; if that is not possible — the system shortcut ⌃N. `systemShortcut`: ⌃N only. `privateAPI`: the "Switch to Desktop N" shortcut for N ≤ 9, invisible window otherwise or as fallback. In all cases, after a moment it is checked whether the switch happened, and the remaining methods are tried. |
 | `reserveScreenSpace` | bool | `true` | — | Strip › Reserve | Reserves the strip's space so that maximized/tiled windows do not cover it. Works only when `stripDisplay ≠ hidden` and `invisibleStrip = false`. Also affects the area in which WindowQueue itself tiles/maximizes (subtracts the reservation width from the strip's side). |
 | `trimWindowsOutsideReservation` | bool | `true` | — | Strip › Reserve (dependent) | When a window is enlarged/placed under the strip in a place the reservation does not cover (other monitors, older applications), it is trimmed after the resizing stops so it does not go under the strip. Active only when `reserveScreenSpace` and `stripDisplay ≠ hidden`; does not touch windows in true fullscreen or ones being dragged with the mouse. |
 | `bindings` | dictionary `{actionName: KeyCombo}` | full set of defaults for `option` (on a fresh install) | keys = raw action names | Shortcuts | Global action shortcuts. Missing entry → the default shortcut for the current super. |

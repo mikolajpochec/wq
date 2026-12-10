@@ -887,8 +887,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let lastNow = model.windows.first { $0.id == last.id } ?? last
         if lastNow.spaceID == target || SpacesBridge.shared.isShowing(target) {
             focus(lastNow, warpCursor: false)
-        } else if !SpaceSwitcher.jump(toSpace: target), let index = model.workspaceNumber(ofSpace: target) {
-            SpaceSwitcher.sendSystemShortcut(index: index)
+        } else {
+            // The Dock's own desktop shortcut is the quicker way there; the carrier covers the rest.
+            let index = model.workspaceNumber(ofSpace: target)
+            let quick = store.prefs.spaceSwitchMethod == .privateAPI
+                && index.map { SpaceSwitcher.sendSystemShortcut(index: $0, toSpace: target) } == true
+            if !quick, !SpaceSwitcher.jump(toSpace: target), let index {
+                SpaceSwitcher.sendSystemShortcut(index: index, toSpace: target)
+            }
         }
         let wanted = windows
         let destination = target
@@ -2741,10 +2747,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let target, SpaceSwitcher.jump(toSpace: target) { break }
             SpaceSwitcher.sendSystemShortcut(index: index)
         case .systemShortcut:
-            SpaceSwitcher.sendSystemShortcut(index: index)
+            SpaceSwitcher.sendSystemShortcut(index: index, toSpace: target)
         case .privateAPI:
-            if let target, SpaceSwitcher.jump(toSpace: target) { break }
-            SpaceSwitcher.sendSystemShortcut(index: index)
+            // The Dock's own shortcut starts the slide on the press; the carrier only after it has
+            // landed and WindowQueue has been activated, which is a noticeable beat later.
+            guard let target else {
+                SpaceSwitcher.sendSystemShortcut(index: index)
+                break
+            }
+            if SpaceSwitcher.sendSystemShortcut(index: index, toSpace: target) { break }
+            if SpaceSwitcher.jump(toSpace: target) { break }
         }
         // Every one of these can quietly do nothing — an empty workspace has no window to focus,
         // and the WindowServer call is refused often enough that it cannot be taken on trust. The
@@ -2779,9 +2791,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Diagnostics.note("workspace \(index): still on \(current.map(String.init) ?? "none"), trying again")
             switch attempt {
             case 0:
-                if !SpaceSwitcher.jump(toSpace: target) { SpaceSwitcher.sendSystemShortcut(index: index) }
+                if !SpaceSwitcher.jump(toSpace: target) { SpaceSwitcher.sendSystemShortcut(index: index, toSpace: target) }
             default:
-                SpaceSwitcher.sendSystemShortcut(index: index)
+                SpaceSwitcher.sendSystemShortcut(index: index, toSpace: target)
             }
             self.ensureArrived(at: target, from: origin, index: index, request: request, attempt: attempt + 1)
         }

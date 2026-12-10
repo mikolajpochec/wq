@@ -7,9 +7,10 @@ enum SpaceSwitchMethod: String, Codable, CaseIterable, Identifiable {
     case focusWindow
     /// Synthesise the built-in ⌃1…⌃9 Mission Control shortcut.
     case systemShortcut
-    /// Carry a window of our own to the workspace through SkyLight and bring it forward, which the
-    /// Dock follows. The name is from when this asked the WindowServer to switch outright; it stays
-    /// so saved settings still read.
+    /// The quickest way that works: Mission Control's own desktop shortcut for workspaces 1…9,
+    /// else carry a window of our own to the workspace through SkyLight and bring it forward, which
+    /// the Dock follows. The name is from when this asked the WindowServer to switch outright; it
+    /// stays so saved settings still read.
     case privateAPI
 
     var id: String { rawValue }
@@ -18,7 +19,7 @@ enum SpaceSwitchMethod: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .focusWindow: return "Focus a window on that workspace"
         case .systemShortcut: return "Send macOS ⌃1…⌃9 shortcut"
-        case .privateAPI: return "Carry an invisible window there (recommended)"
+        case .privateAPI: return "Fastest available (recommended)"
         }
     }
 
@@ -27,11 +28,40 @@ enum SpaceSwitchMethod: String, Codable, CaseIterable, Identifiable {
         case .focusWindow:
             return "Activates the first queued window on the target workspace, which makes macOS animate to it. Workspaces with no windows are reached by carrying an invisible window there."
         case .systemShortcut:
-            return "Requires “Switch to Desktop N” to be enabled in System Settings › Keyboard › Keyboard Shortcuts › Mission Control."
+            return "Presses Mission Control's “Switch to Desktop N” shortcut (switched on for the press if it is off in System Settings). Workspaces 1–9 only."
         case .privateAPI:
-            return "Moves an invisible window of WindowQueue's to that workspace and brings it forward, so macOS animates there. Works for empty workspaces and past ⌃9."
+            return "Presses Mission Control's “Switch to Desktop N” shortcut, which macOS acts on straight away, for workspaces 1–9. Past 9, or if that fails, moves an invisible window of WindowQueue's to the workspace and brings it forward."
         }
     }
+}
+
+/// The press that makes the Dock switch to desktop N itself, through Mission Control's own
+/// "Switch to Desktop N" shortcut (symbolic hot keys 118…126 for desktops 1…9).
+struct DesktopShortcut: Equatable {
+    let hotKey: Int32
+    let keyCode: CGKeyCode
+    let flags: CGEventFlags
+    /// The shortcut is off in System Settings, so it has to be switched on for this one press.
+    let enableForPress: Bool
+
+    static func hotKey(forDesktop index: Int) -> Int32? {
+        (1...9).contains(index) ? 117 + Int32(index) : nil
+    }
+
+    /// - Parameters:
+    ///   - bound: the key and modifiers the shortcut is bound to, nil when unknown.
+    ///   - enabled: whether it is on, nil when that cannot be read.
+    static func resolve(desktop index: Int, bound: (CGKeyCode, CGEventFlags)?, enabled: Bool?) -> DesktopShortcut? {
+        guard let hotKey = hotKey(forDesktop: index) else { return nil }
+        let (keyCode, flags) = bound ?? (digitKeyCodes[index - 1], .maskControl)
+        return DesktopShortcut(hotKey: hotKey, keyCode: keyCode, flags: flags, enableForPress: enabled == false)
+    }
+
+    static let digitKeyCodes: [CGKeyCode] = [
+        CGKeyCode(kVK_ANSI_1), CGKeyCode(kVK_ANSI_2), CGKeyCode(kVK_ANSI_3),
+        CGKeyCode(kVK_ANSI_4), CGKeyCode(kVK_ANSI_5), CGKeyCode(kVK_ANSI_6),
+        CGKeyCode(kVK_ANSI_7), CGKeyCode(kVK_ANSI_8), CGKeyCode(kVK_ANSI_9),
+    ]
 }
 
 enum SpaceSwitcher {
@@ -157,26 +187,39 @@ enum SpaceSwitcher {
     private static let addWindows = symbol("CGSAddWindowsToSpaces", as: WindowsSpacesFn.self)
     private static let removeWindows = symbol("CGSRemoveWindowsFromSpaces", as: WindowsSpacesFn.self)
 
-    private static let digitKeyCodes: [CGKeyCode] = [
-        CGKeyCode(kVK_ANSI_1), CGKeyCode(kVK_ANSI_2), CGKeyCode(kVK_ANSI_3),
-        CGKeyCode(kVK_ANSI_4), CGKeyCode(kVK_ANSI_5), CGKeyCode(kVK_ANSI_6),
-        CGKeyCode(kVK_ANSI_7), CGKeyCode(kVK_ANSI_8), CGKeyCode(kVK_ANSI_9),
-    ]
-
-    /// Posts the system-wide ⌃N Mission Control shortcut for the 1-based workspace index.
+    /// Has the Dock switch to the 1-based desktop through Mission Control's own "Switch to Desktop N"
+    /// shortcut, which is the quickest way there: the Dock starts the slide on the key press, while
+    /// the carrier has to land on the target, wait and get WindowQueue activated before the Dock
+    /// follows. A shortcut switched off in System Settings is switched on for the one press.
+    /// - Parameter spaceID: the desktop's space, so `destination` knows where the slide is going.
     @discardableResult
-    static func sendSystemShortcut(index: Int) -> Bool {
-        guard digitKeyCodes.indices.contains(index - 1) else { return false }
-        let key = digitKeyCodes[index - 1]
-        guard let source = CGEventSource(stateID: .hidSystemState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
+    static func sendSystemShortcut(index: Int, toSpace spaceID: UInt64? = nil) -> Bool {
+        guard let hotKey = DesktopShortcut.hotKey(forDesktop: index),
+              let shortcut = DesktopShortcut.resolve(desktop: index, bound: SymbolicHotKeys.value(of: hotKey),
+                                                     enabled: SymbolicHotKeys.isEnabled(hotKey)),
+              let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: shortcut.keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: shortcut.keyCode, keyDown: false)
         else { return false }
-
-        down.flags = .maskControl
-        up.flags = .maskControl
+        if shortcut.enableForPress, !SymbolicHotKeys.setEnabled(hotKey, true) {
+            Diagnostics.note("desktop \(index) shortcut is off and could not be switched on")
+            return false
+        }
+        down.flags = shortcut.flags
+        up.flags = shortcut.flags
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        if shortcut.enableForPress {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                SymbolicHotKeys.setEnabled(hotKey, false)
+            }
+        }
+        if let spaceID {
+            // Retires a carrier jump still on its way, which would otherwise pull back to its target.
+            generation &+= 1
+            heading = (spaceID, Date().addingTimeInterval(headingLifetime))
+        }
+        Diagnostics.note("space switch: desktop \(index) shortcut\(shortcut.enableForPress ? " (switched on for the press)" : "")")
         return true
     }
 }
