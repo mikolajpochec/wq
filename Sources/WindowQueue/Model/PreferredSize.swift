@@ -125,6 +125,34 @@ struct PreferredSize: Codable, Hashable {
         }
     }
 
+    struct MenuItem {
+        let title: String
+        var key = ""
+        var ticked = false
+        let choice: Choice
+    }
+
+    /// What the size menu offers, in sections.
+    /// - Parameters:
+    ///   - size: the preferred size in force.
+    ///   - measured: what the window measures now.
+    static func menu(for size: PreferredSize?, measured: CGSize?) -> [[MenuItem]] {
+        // Picking one again only takes the size again: a toggle would lose it to a second press.
+        let current = zip(Kind.allCases, ["w", "h", "r"]).map { kind, key in
+            let now = measured.flatMap { PreferredSize.measured(kind, of: $0)[kind] }.map { " (\(text(kind, $0)))" } ?? ""
+            return MenuItem(title: "Current \(kind.title)\(now)", key: key,
+                            ticked: measured.map { size?.isMet(kind, by: $0) == true } ?? false, choice: .current(kind))
+        }
+        let ratios = commonRatios.enumerated().map { index, ratio in
+            MenuItem(title: ratio.title, key: "\(index + 1)", ticked: size?.ratio == ratio.size.ratio, choice: .with(ratio.size))
+        }
+        let set = Kind.allCases.compactMap { kind in size?[kind].map { (kind, $0) } }
+        let removals = set.count < 2 ? [] : set.map { kind, value in
+            MenuItem(title: "Remove \(kind.title) (\(text(kind, value)))", choice: .without(kind))
+        }
+        return [current, ratios, removals + [MenuItem(title: "No Preferred Size", key: "0", choice: .clear)]]
+    }
+
     // MARK: In words
 
     /// A value as `parse` reads it.

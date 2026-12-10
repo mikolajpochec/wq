@@ -23,11 +23,23 @@ enum Declutter {
         let fitted = frames.map { fit($0, into: area) }
         // Nothing covers anything: whatever needed pulling on screen has been, and the rest stays.
         guard overlaps(fitted) else { return fitted }
-        var out = fitted
         let aims = frames.indices.map { preferred[safe: $0] ?? nil }
-        place(Array(fitted.indices), frames: fitted, in: area, gap: gap, minimumSize: minimumSize,
-              preferred: aims, into: &out)
-        return out
+        /// How much of the preferred sizes was lost.
+        func shortfall(_ out: [CGRect]) -> CGFloat {
+            aims.indices.filter { aims[$0] != nil }.reduce(0) {
+                $0 + max(0, fitted[$1].width - out[$1].width) + max(0, fitted[$1].height - out[$1].height)
+            }
+        }
+        // Where that does not get them their size, once more at the others' greater expense.
+        var best: [CGRect]?
+        for weight in preferredWeights {
+            var out = fitted
+            place(Array(fitted.indices), frames: fitted, in: area, gap: gap, minimumSize: minimumSize,
+                  preferred: aims, weight: weight, into: &out)
+            if best == nil || shortfall(out) < shortfall(best!) - 1 { best = out }
+            if shortfall(best!) <= 1 { break }
+        }
+        return best ?? fitted
     }
 
     /// Whether any two frames cover a visible part of each other; touching edges do not count.
@@ -59,12 +71,12 @@ enum Declutter {
     }
 
     /// How much more a change to a window with a preferred size weighs than to one without.
-    private static let preferredWeight: CGFloat = 20
+    private static let preferredWeights: [CGFloat] = [20, 1000]
 
     private enum Axis { case x, y }
 
     private static func place(_ indices: [Int], frames: [CGRect], in cell: CGRect, gap: CGFloat,
-                              minimumSize: CGSize, preferred: [PreferredSize?], into out: inout [CGRect]) {
+                              minimumSize: CGSize, preferred: [PreferredSize?], weight: CGFloat, into out: inout [CGRect]) {
         guard indices.count > 1 else {
             if let only = indices.first { out[only] = fit(frames[only], into: cell, preferred: preferred[only]) }
             return
@@ -75,11 +87,11 @@ enum Declutter {
             return
         }
         guard let split = bestSplit(indices, frames: frames, in: cell, gap: gap, minimumSize: minimumSize,
-                                    preferred: preferred)
+                                    preferred: preferred, weight: weight)
         else { return }
         let (first, second) = halves(of: cell, along: split.axis, at: split.line, gap: gap)
-        place(split.before, frames: frames, in: first, gap: gap, minimumSize: minimumSize, preferred: preferred, into: &out)
-        place(split.after, frames: frames, in: second, gap: gap, minimumSize: minimumSize, preferred: preferred, into: &out)
+        place(split.before, frames: frames, in: first, gap: gap, minimumSize: minimumSize, preferred: preferred, weight: weight, into: &out)
+        place(split.after, frames: frames, in: second, gap: gap, minimumSize: minimumSize, preferred: preferred, weight: weight, into: &out)
     }
 
     /// The two cells either side of a cut, a gap apart.
@@ -120,7 +132,7 @@ enum Declutter {
     /// it later. The crowding term is lowest when each side gets room in proportion to what its
     /// windows want, which is what spreads a pile of maximized windows out evenly.
     private static func bestSplit(_ indices: [Int], frames: [CGRect], in cell: CGRect, gap: CGFloat,
-                                  minimumSize: CGSize, preferred: [PreferredSize?]) -> Split? {
+                                  minimumSize: CGSize, preferred: [PreferredSize?], weight: CGFloat) -> Split? {
         var best: Split?
         let yields = indices.contains { preferred[$0] != nil }
         let wanted = Dictionary(uniqueKeysWithValues: indices.map { ($0, area(fit(frames[$0], into: cell))) })
@@ -161,13 +173,13 @@ enum Declutter {
                     for (side, members, want) in [(first, before, wantBefore), (second, after, wantAfter)] {
                         for index in members {
                             let disturbed = change(frames[index], fit(frames[index], into: side, preferred: preferred[index]))
-                            cost += disturbed * (preferred[index] == nil ? 1 : preferredWeight)
+                            cost += disturbed * (preferred[index] == nil ? 1 : weight)
                         }
                         let room = max(area(side), 1)
                         let crowding = max(0, want - room)
                         // Windows with no preferred size are the ones to be squeezed next to one that has.
                         let givesWay = yields && members.allSatisfy { preferred[$0] == nil }
-                        cost += crowding * crowding / room / (givesWay ? preferredWeight : 1)
+                        cost += crowding * crowding / room / (givesWay ? weight : 1)
                     }
                     if best == nil || cost < best!.cost - 0.5 {
                         best = Split(axis: axis, line: line, before: before, after: after, cost: cost)

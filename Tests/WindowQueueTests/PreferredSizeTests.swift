@@ -123,6 +123,48 @@ final class PreferredSizeTests: XCTestCase {
         XCTAssertEqual(out[0].size, CGSize(width: 1000, height: 700))
     }
 
+    /// Piles where the cheapest cuts would take from the height to disturb the others less.
+    func testDeclutterGivesUpNeitherSideWhileTheOtherWindowsCanMakeRoom() {
+        let area = CGRect(x: 0, y: 0, width: 2560, height: 1600)
+        let size = PreferredSize(width: 1051, height: 991)
+        let piles = [
+            [CGRect(x: 650, y: 390, width: 1051, height: 991), CGRect(x: 135, y: 34, width: 1879, height: 841),
+             CGRect(x: 816, y: 741, width: 918, height: 819)],
+            [CGRect(x: 967, y: 109, width: 1051, height: 991), CGRect(x: 874, y: 29, width: 1302, height: 1266), area, area, area],
+        ]
+        for pile in piles {
+            let out = Declutter.arrange(pile, in: area, gap: 8, preferred: pile.indices.map { $0 == 0 ? size : nil })
+            XCTAssertFalse(Declutter.overlaps(out))
+            XCTAssertEqual(out[0].width, 1051, accuracy: 1)
+            XCTAssertEqual(out[0].height, 991, accuracy: 1)
+        }
+    }
+
+    // MARK: - The menu
+
+    func testPickingTheCurrentSizeAgainKeepsIt() {
+        let size = CGSize(width: 1051, height: 991)
+        let both = PreferredSize(width: 1051, height: 991)
+        let items = PreferredSize.menu(for: both, measured: size).joined()
+        for key in ["w", "h"] {
+            let item = items.first { $0.key == key }
+            XCTAssertEqual(item?.ticked, true)
+            XCTAssertEqual(item?.choice.applied(to: both, measured: size), both)
+        }
+        let wide = items.first { $0.title.hasPrefix("Current Width") }
+        XCTAssertEqual(wide?.title, "Current Width (1051)")
+    }
+
+    func testEachMeasureIsTakenOffByItsOwnItem() {
+        let both = PreferredSize(width: 1051, height: 991)
+        let size = CGSize(width: 400, height: 300)
+        let removals = PreferredSize.menu(for: both, measured: size).joined().filter { $0.title.hasPrefix("Remove") }
+        XCTAssertEqual(removals.map(\.title), ["Remove Width (1051)", "Remove Height (991)"])
+        XCTAssertEqual(removals.map { $0.choice.applied(to: both, measured: size) }, [.height(991), .width(1051)])
+        XCTAssertFalse(PreferredSize.menu(for: .width(1051), measured: size).joined().contains { $0.title.hasPrefix("Remove") },
+                       "No Preferred Size does that")
+    }
+
     func testBothSurviveARestart() {
         let name = "PreferredSizeTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!

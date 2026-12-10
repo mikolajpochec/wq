@@ -1894,34 +1894,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   - measured: the window's size now, shown on the items that take it.
     private func addSizeChoices(to menu: NSMenu, set: PreferredSize??, measured: CGSize?, keys: Bool,
                                 outcome: MenuOutcome, pick: @escaping (PreferredSize.Choice) -> Void) {
-        func add(_ title: String, key: String, ticked: Bool, _ choice: PreferredSize.Choice) {
-            let item = MarkMenuItem(title: title) {
-                outcome.picked = true
-                pick(choice)
-            }
-            if keys {
-                item.keyEquivalent = key
-                item.keyEquivalentModifierMask = []
-            }
-            item.state = ticked ? .on : .off
-            menu.addItem(item)
-        }
         let size = set ?? nil
         if let size { menu.addItem(.sectionHeader(title: "Preferred: \(size.label)")) }
-        // They add up: each is ticked while it is set, and picking a ticked one takes it back off.
-        for (kind, key) in zip(PreferredSize.Kind.allCases, ["w", "h", "r"]) {
-            let now = measured.flatMap { PreferredSize.measured(kind, of: $0)[kind] }
-                .map { " (\(PreferredSize.text(kind, $0)))" } ?? ""
-            let ticked = measured.map { size?.isMet(kind, by: $0) == true } ?? false
-            add("Current \(kind.title)\(now)", key: key, ticked: ticked, ticked ? .without(kind) : .current(kind))
+        for (index, section) in PreferredSize.menu(for: size, measured: measured).enumerated() {
+            if index > 0 { menu.addItem(.separator()) }
+            for choice in section {
+                let item = MarkMenuItem(title: choice.title) {
+                    outcome.picked = true
+                    pick(choice.choice)
+                }
+                if keys {
+                    item.keyEquivalent = choice.key
+                    item.keyEquivalentModifierMask = []
+                }
+                item.state = choice.ticked || choice.key == "0" && set == .some(nil) ? .on : .off
+                menu.addItem(item)
+            }
         }
-        menu.addItem(.separator())
-        for (index, ratio) in PreferredSize.commonRatios.enumerated() {
-            let ticked = size?.ratio == ratio.size.ratio
-            add(ratio.title, key: "\(index + 1)", ticked: ticked, ticked ? .without(.ratio) : .with(ratio.size))
-        }
-        menu.addItem(.separator())
-        add("No Preferred Size", key: "0", ticked: set == .some(nil), .clear)
     }
 
     /// A new preferred size takes effect at once, and is said in a popup.
