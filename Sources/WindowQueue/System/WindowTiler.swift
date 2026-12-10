@@ -101,12 +101,15 @@ enum WindowTiler {
         var limits = members.map {
             respectsSizeLimits ? WindowSizeLimits.limits(of: $0.window, element: $0.element) : .none
         }
+        // What the user would have each window measure, if the others can make room for it. A window
+        // filling the area by itself was asked to fill it.
+        let preferred = members.map { members.count > 1 ? PreferredSizes.shared.size(for: $0.window) : nil }
         let holds = respectsSizeLimits && showsPlaceholders && members.count > 1
 
         func plan() -> TileSolver.Plan {
-            guard limits.allSatisfy(\.isNone) else {
+            guard limits.allSatisfy(\.isNone), preferred.allSatisfy({ $0 == nil }) else {
                 return TileSolver.plan(units: members.map(\.unit), limits: limits, in: bounds,
-                                       inset: gaps.inner / 2, holdOversized: holds)
+                                       inset: gaps.inner / 2, holdOversized: holds, preferred: preferred)
             }
             let frames = members.map { member in
                 let unit = member.unit

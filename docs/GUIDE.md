@@ -53,6 +53,12 @@ always-on-top strip showing that list, and workspace switching by number.
   be shrunk, so that none covers another. Windows already in the clear stay exactly where they are; a pile
   of maximized ones ends up sharing the screen. With several windows aimed at, only those are sorted out
   among themselves. Each screen is done on its own, less the strip's room.
+- `⌃⌥S`, or right-clicking a window's icon on the strip and choosing Preferred Size, sets the **preferred
+  size** of a window: a width (`W`), a height (`H`) or a ratio (`R`; `1`–`5` pick a common one, `0` none).
+  Tiling, declutter and moving to another monitor aim for it and share what is left among the other
+  windows, getting as close as they can when there isn't room. You can still resize the window by hand.
+  It lasts until the window closes; under **All … Windows** it goes for every window of the app and is
+  remembered. (A test feature.)
 - Fullscreening a window (`⌥F`, again to restore) also focuses the queue on it: it moves to the front of
   its workspace, the workspace's other windows are tinted blue in the strip, and cycling skips them
   until the window is restored, which puts the order back. Off in Settings › Tiling.

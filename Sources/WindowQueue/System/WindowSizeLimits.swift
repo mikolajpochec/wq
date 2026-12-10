@@ -214,10 +214,13 @@ enum TileSolver {
     ///   - units: the layout's unit rects, origin top left.
     ///   - area: the room to share, in the same coordinates as the result.
     ///   - inset: room each cell leaves on every side, the half gap between windows.
+    ///   - preferred: the size each window should have where the others can make room for it.
     /// - Returns: each window's frame.
-    static func frames(units: [CGRect], limits: [SizeLimits], in area: CGRect, inset: CGFloat) -> [CGRect] {
-        zip(rooms(units: units, limits: limits, in: area, inset: inset), limits).map { room, limits in
-            centred(limits.fitted(in: room.size), in: room)
+    static func frames(units: [CGRect], limits: [SizeLimits], in area: CGRect, inset: CGFloat,
+                       preferred: [PreferredSize?] = []) -> [CGRect] {
+        let rooms = rooms(units: units, limits: limits, in: area, inset: inset, preferred: preferred)
+        return rooms.indices.map { i in
+            centred(fitted(limits[i], preferred[safe: i] ?? nil, in: rooms[i].size), in: rooms[i])
         }
     }
 
@@ -240,12 +243,13 @@ enum TileSolver {
     ///
     /// One window always stays in: with all of them too big there is nothing to make room for.
     static func plan(units: [CGRect], limits: [SizeLimits], in area: CGRect, inset: CGFloat,
-                     holdOversized: Bool) -> Plan {
+                     holdOversized: Bool, preferred: [PreferredSize?] = []) -> Plan {
         var held = Set<Int>()
         while true {
             let effective = limits.indices.map { held.contains($0) ? SizeLimits.none : limits[$0] }
-            let rooms = self.rooms(units: units, limits: effective, in: area, inset: inset)
-            let sizes = zip(rooms, limits).map { $1.fitted(in: $0.size) }
+            let aims = limits.indices.map { held.contains($0) ? nil : preferred[safe: $0] ?? nil }
+            let rooms = self.rooms(units: units, limits: effective, in: area, inset: inset, preferred: aims)
+            let sizes = rooms.indices.map { fitted(limits[$0], aims[$0], in: rooms[$0].size) }
             // One at a time, the one reaching furthest past its room first: with that one out of
             // the way, the others may well fit.
             let reach = { (i: Int) in max(sizes[i].width - rooms[i].width, sizes[i].height - rooms[i].height) }
@@ -271,17 +275,23 @@ enum TileSolver {
         }
     }
 
+    /// The size a window takes in its room: what it prefers, as far as its limits allow.
+    private static func fitted(_ limits: SizeLimits, _ preferred: PreferredSize?, in room: CGSize) -> CGSize {
+        limits.fitted(in: preferred?.box(in: room) ?? room)
+    }
+
     private static func centred(_ size: CGSize, in room: CGRect) -> CGRect {
         CGRect(x: (room.midX - size.width / 2).rounded(), y: (room.midY - size.height / 2).rounded(),
                width: size.width, height: size.height)
     }
 
     /// Each window's room: its cell, shared out by the limits, less `inset` on every side.
-    static func rooms(units: [CGRect], limits: [SizeLimits], in area: CGRect, inset: CGFloat) -> [CGRect] {
+    static func rooms(units: [CGRect], limits: [SizeLimits], in area: CGRect, inset: CGFloat,
+                      preferred: [PreferredSize?] = []) -> [CGRect] {
         let cells: [CGRect]
         if let root = node(Array(units.indices), units) {
             var solved = [CGRect](repeating: .zero, count: units.count)
-            place(root, in: area, limits: limits, inset: inset, into: &solved)
+            place(root, in: area, limits: limits, preferred: preferred, inset: inset, into: &solved)
             cells = solved
         } else {
             cells = units.map {
@@ -330,46 +340,88 @@ enum TileSolver {
     }
 
     private static func range(_ node: Node, horizontal: Bool, across: CGFloat,
-                              limits: [SizeLimits], inset: CGFloat) -> ClosedRange<CGFloat> {
+                              limits: [SizeLimits], preferred: [PreferredSize?] = [],
+                              inset: CGFloat) -> ClosedRange<CGFloat> {
         switch node {
         case .leaf(let i):
-            let range = limits[i].range(horizontal: horizontal, across: across - 2 * inset)
+            let hard = limits[i].range(horizontal: horizontal, across: across - 2 * inset)
+            let range = (preferred[safe: i] ?? nil)?
+                .range(hard, horizontal: horizontal, across: across - 2 * inset) ?? hard
             return (range.lowerBound + 2 * inset)...(range.upperBound + 2 * inset)
         case let .split(splitHorizontal, children, weights):
             let total = weights.reduce(0, +)
             if splitHorizontal == horizontal {
-                let ranges = children.map { range($0, horizontal: horizontal, across: across, limits: limits, inset: inset) }
+                let ranges = children.map { range($0, horizontal: horizontal, across: across, limits: limits, preferred: preferred, inset: inset) }
                 let low = ranges.map(\.lowerBound).reduce(0, +)
                 return low...max(low, ranges.map(\.upperBound).reduce(0, +))
             }
             // Side by side the other way: all share this extent, each with its share of the other.
             let ranges = zip(children, weights).map {
-                range($0, horizontal: horizontal, across: across * $1 / total, limits: limits, inset: inset)
+                range($0, horizontal: horizontal, across: across * $1 / total, limits: limits, preferred: preferred, inset: inset)
             }
             let low = ranges.map(\.lowerBound).max() ?? 0
             return low...max(low, ranges.map(\.upperBound).min() ?? .infinity)
         }
     }
 
-    private static func place(_ node: Node, in rect: CGRect, limits: [SizeLimits], inset: CGFloat,
-                              into frames: inout [CGRect]) {
+    private static func place(_ node: Node, in rect: CGRect, limits: [SizeLimits], preferred: [PreferredSize?],
+                              inset: CGFloat, into frames: inout [CGRect]) {
         switch node {
         case .leaf(let i):
             frames[i] = rect
         case let .split(horizontal, children, weights):
             let across = horizontal ? rect.height : rect.width
             let ranges = children.map { range($0, horizontal: horizontal, across: across, limits: limits, inset: inset) }
-            let extents = share(horizontal ? rect.width : rect.height, ranges: ranges, weights: weights)
+            let total = horizontal ? rect.width : rect.height
+            let extents: [CGFloat]
+            if preferred.contains(where: { $0 != nil }) {
+                let aims = children.map {
+                    range($0, horizontal: horizontal, across: across, limits: limits, preferred: preferred, inset: inset)
+                }
+                let least = usable(horizontal: horizontal) + 2 * inset
+                extents = share(total, ranges: ranges, aims: aims, weights: weights, least: least)
+            } else {
+                extents = share(total, ranges: ranges, weights: weights)
+            }
             var start = horizontal ? rect.minX : rect.minY
             for (child, extent) in zip(children, extents) {
                 let end = (start + extent).rounded()
                 let part = horizontal
                     ? CGRect(x: start, y: rect.minY, width: end - start, height: rect.height)
                     : CGRect(x: rect.minX, y: start, width: rect.width, height: end - start)
-                place(child, in: part, limits: limits, inset: inset, into: &frames)
+                place(child, in: part, limits: limits, preferred: preferred, inset: inset, into: &frames)
                 start = end
             }
         }
+    }
+
+    /// The least of a window that is still of use, which one window's preferred size does not
+    /// squeeze another below.
+    private static func usable(horizontal: Bool) -> CGFloat { horizontal ? 320 : 220 }
+
+    /// Splits `total` so that each gets an extent within its aim if at all possible. The ranges are
+    /// what windows accept, the aims what they prefer. What cannot be had for everyone is given up
+    /// in proportion to how much each asks for, while nobody goes below `least` (or a good half of
+    /// an even share, if that is less) for it.
+    static func share(_ total: CGFloat, ranges: [ClosedRange<CGFloat>], aims: [ClosedRange<CGFloat>],
+                      weights: [CGFloat], least: CGFloat) -> [CGFloat] {
+        let weightSum = weights.reduce(0, +)
+        var wanted: [ClosedRange<CGFloat>] = [], giving: [ClosedRange<CGFloat>] = []
+        for (i, hard) in ranges.enumerated() {
+            let high = min(max(aims[i].upperBound, hard.lowerBound), hard.upperBound)
+            let floor = min(least, total * weights[i] / weightSum * 0.6, high)
+            let low = min(max(aims[i].lowerBound, hard.lowerBound, floor), high)
+            wanted.append(low...high)
+            giving.append(min(max(hard.lowerBound, floor), low)...low)
+        }
+        if wanted.map(\.lowerBound).reduce(0, +) <= total {
+            return share(total, ranges: wanted, weights: weights)
+        }
+        if giving.map(\.lowerBound).reduce(0, +) <= total {
+            return share(total, ranges: giving, weights: wanted.map { max($0.lowerBound, 1) })
+        }
+        // Not even room for what the windows accept and `least` of the others: preferences are moot.
+        return share(total, ranges: ranges, weights: weights)
     }
 
     /// Splits `total` in proportion to the weights as far as each range allows.

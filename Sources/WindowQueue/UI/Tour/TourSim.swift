@@ -45,6 +45,7 @@ enum TourEvent: Hashable {
     case pictured, recorded, videoSaved, hidStrip, stripBack, peekedStrip, dragged, dropped
     case closed, closedWhileAiming
     case boundKey, jumpedToKey
+    case sizedWindow
 }
 
 /// Where the pretend desktop starts: which windows, and on which workspace and monitor each is.
@@ -139,6 +140,8 @@ final class TourSim: ObservableObject {
     @Published private(set) var markPrompt: Flash?
     /// Quick marks: the window each key is bound to.
     @Published private(set) var marks: [Int: Int] = [:]
+    /// Preferred sizes, in shares of the desktop's free area.
+    @Published private(set) var preferred: [Int: PreferredSize] = [:]
     @Published private(set) var done: Set<TourEvent> = []
 
     private var layoutsUsed: Set<String> = []
@@ -147,7 +150,7 @@ final class TourSim: ObservableObject {
     private var aimingOpenedAt = Date.distantPast
     private var dragStart = 0
     private var launcherName = "Spotlight"
-    private enum MarkCapture { case bind(Int), jump }
+    private enum MarkCapture { case bind(Int), jump, size(Int) }
     private var markCapture: MarkCapture?
     var animated = true
 
@@ -198,6 +201,7 @@ final class TourSim: ObservableObject {
             markPrompt = nil
             markCapture = nil
             marks = [:]
+            preferred = [:]
             layoutsUsed = []
         }
     }
@@ -313,14 +317,16 @@ final class TourSim: ObservableObject {
             let home = CGRect(x: area.minX + window.home.minX * area.width,
                               y: area.minY + window.home.minY * area.height,
                               width: window.home.width * area.width, height: window.home.height * area.height)
-            out[id] = fit(window, in: home)
+            let size = preferredSize(of: id, in: area)?.applied(to: home.size, within: area.size) ?? home.size
+            out[id] = fit(window, in: Declutter.fit(CGRect(origin: home.origin, size: size), into: area))
         }
         if decluttered, here.count >= 2 {
             // Every window in view at once, none on top of another.
             let options = TileLayout.options(for: here.count)
             if let layout = options.first(where: { $0.kind == "Grid" }) ?? options.first(where: { $0.kind == "Columns" }) {
                 let limits = here.map { id in window(id)?.aspect.map { SizeLimits(aspect: $0) } ?? .none }
-                let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 6)
+                let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 6,
+                                               preferred: here.map { preferredSize(of: $0, in: area) })
                 for (id, frame) in zip(here, frames) { out[id] = frame }
             }
         }
@@ -331,7 +337,8 @@ final class TourSim: ObservableObject {
                 ?? options.first { $0.kind == TileLayout.kind(of: tiledLayout) } ?? options.first
             if let layout {
                 let limits = order.map { id in window(id)?.aspect.map { SizeLimits(aspect: $0) } ?? .none }
-                let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 3)
+                let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 3,
+                                               preferred: order.map { preferredSize(of: $0, in: area) })
                 for (id, frame) in zip(order, frames) { out[id] = frame }
             }
         }
@@ -339,6 +346,14 @@ final class TourSim: ObservableObject {
             if let window = window(id) { out[id] = fit(window, in: area.insetBy(dx: 3, dy: 3)) }
         }
         return out
+    }
+
+    private func preferredSize(of id: Int, in area: CGRect) -> PreferredSize? {
+        switch preferred[id] {
+        case .width(let share): return .width((share * area.width).rounded())
+        case .height(let share): return .height((share * area.height).rounded())
+        case let size: return size
+        }
     }
 
     private func fit(_ window: SimWindow, in box: CGRect) -> CGRect {
@@ -597,6 +612,7 @@ final class TourSim: ObservableObject {
             case .toggleInvisibleStrip: toggleStrip()
             case .closeWindow: closeTarget()
             case .bindWindowKey, .bindAppKey: beginBind()
+            case .preferredSize: beginSize()
             case .jumpToKey: beginJump()
             default:
                 if let index = action.spaceIndex {
@@ -1059,6 +1075,28 @@ final class TourSim: ObservableObject {
         awaitMarkKey(.jump, prompt: "Jump to…  " + list.joined(separator: " · "))
     }
 
+    private func beginSize() {
+        guard let target = takeTarget() else { return }
+        awaitMarkKey(.size(target), prompt: "\(window(target)?.name ?? "Window"): W width · H height · R ratio · 0 none")
+    }
+
+    /// The real menu asks how wide or high; here it is a size that shows.
+    private func setSize(_ keyCode: Int, of target: Int) {
+        let name = window(target)?.name ?? "Window"
+        switch keyCode {
+        case kVK_ANSI_W: preferred[target] = .width(0.64)
+        case kVK_ANSI_H: preferred[target] = .height(0.64)
+        case kVK_ANSI_R: preferred[target] = .ratio(1)
+        case kVK_ANSI_0:
+            preferred[target] = nil
+            flash(.note, "\(name): no preferred size")
+            return
+        default: return
+        }
+        done.insert(.sizedWindow)
+        flash(.note, "\(name) now prefers that \(preferred[target]!.kind.title.lowercased())")
+    }
+
     /// Holds the prompt up until the mark's key comes, or for as long as the real one waits.
     private func awaitMarkKey(_ capture: MarkCapture, prompt: String) {
         flashCount += 1
@@ -1085,6 +1123,8 @@ final class TourSim: ObservableObject {
             marks[keyCode] = target
             done.insert(.boundKey)
             flash(.note, "\(key) → \(window(target)?.name ?? "Window")")
+        case .size(let target):
+            setSize(keyCode, of: target)
         case .jump:
             guard let target = marks[keyCode], !closed.contains(target) else {
                 flash(.note, "Nothing on \(key)")

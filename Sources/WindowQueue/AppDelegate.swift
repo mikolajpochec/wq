@@ -261,7 +261,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
         model.$windows
             .receive(on: RunLoop.main)
-            .sink { windows in WindowMarks.shared.prune(keeping: Set(windows.map(\.id))) }
+            .sink { windows in
+                let live = Set(windows.map(\.id))
+                WindowMarks.shared.prune(keeping: live)
+                PreferredSizes.shared.prune(keeping: live)
+            }
             .store(in: &cancellables)
         groupPanel.onBack = { [weak self] in
             guard let self else { return }
@@ -1368,6 +1372,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .cycleWindowColour:
                 cycleColour(of: markTargets(around: nil))
                 return
+            case .preferredSize:
+                showSizeMenu(for: markTargets(around: nil))
+                return
             // Binding while aiming binds the window aimed at.
             case .bindWindowKey, .bindAppKey:
                 let window = aimedWindow
@@ -1466,6 +1473,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showMarkMenu(for: markTargets(around: nil))
         case .cycleWindowColour:
             cycleColour(of: markTargets(around: nil))
+        case .preferredSize:
+            showSizeMenu(for: markTargets(around: nil))
         case .closeWindow:
             closeSelectedWindow()
         case .search:
@@ -1620,13 +1629,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let title = first.displayTitle.count > 48 ? first.displayTitle.prefix(47) + "…" : first.displayTitle
         menu.addItem(.sectionHeader(title: windows.count == 1 ? title : "\(windows.count) windows"))
 
-        var renaming = false
-        // A colour picked is the end of the job: aiming closes after it, rather than coming back with
-        // its layout menu or popup as it does when the menu is dismissed.
-        var picked = false
+        let outcome = MenuOutcome()
         if windows.count == 1 {
             let name = MarkMenuItem(title: marks.name(for: first.id) == nil ? "Name Window…" : "Rename Window…") { [weak self] in
-                renaming = true
+                outcome.prompts = true
                 // After the menu has closed, so the alert is not run from inside its tracking loop.
                 DispatchQueue.main.async { self?.promptForName(of: first) }
             }
@@ -1644,7 +1650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let current: WindowTint?? = owned.count == 1 ? .some(owned.first!) : nil
         addColourItems(to: menu, current: current, numbered: true) { tint in
             for id in ids { marks.setTint(tint, for: id) }
-            picked = true
+            outcome.picked = true
             self.confirmColour(tint, of: windows)
         }
         // A group shared by every target can be coloured as a whole.
@@ -1656,7 +1662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             submenu.autoenablesItems = false
             addColourItems(to: submenu, current: .some(marks.groupTint(groupID)), numbered: false) { tint in
                 marks.setTint(tint, forGroup: groupID)
-                picked = true
+                outcome.picked = true
                 self.toastAfterMenu(title: tint.map { "Group \(groupID): \($0.title)" } ?? "Group \(groupID): no colour",
                                     subtitle: "Every window in the group")
             }
@@ -1664,8 +1670,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let tint = marks.groupTint(groupID) { item.image = tint.swatch }
             menu.addItem(item)
         }
+        menu.addItem(.separator())
+        let size = NSMenuItem(title: "Preferred Size", action: nil, keyEquivalent: "")
+        let sizes = NSMenu()
+        sizes.autoenablesItems = false
+        addSizeItems(to: sizes, for: windows, keys: false, outcome: outcome)
+        size.submenu = sizes
+        menu.addItem(size)
 
         Diagnostics.note("mark menu for \(ids)\(view == nil ? " (keyboard)" : "")")
+        popUp(menu, beside: first, outcome: outcome, in: view, at: point)
+    }
+
+    /// Opens a menu about a window beside its icon on the strip, with aiming and the popups out of
+    /// its way, and puts everything back once it closes.
+    private func popUp(_ menu: NSMenu, beside first: ManagedWindow, outcome: MenuOutcome,
+                       in view: NSView? = nil, at point: NSPoint? = nil) {
         // The popup (and its window picture, which aiming and hovering hold up) would cover the menu.
         toast?.isSuppressed = true
         // Aiming swallows every key; the menu needs them while it is open, and aiming gets them back
@@ -1682,11 +1702,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         defer {
             toast?.isSuppressed = false
-            if wasAiming, model.aimingID != nil, picked {
+            if wasAiming, model.aimingID != nil, outcome.picked {
                 // The selection stays where it was; nothing is focused.
                 endAiming(commit: false)
-            } else if wasAiming, model.aimingID != nil, renaming {
-                // The name prompt opens next and takes the keyboard; it resumes aiming itself.
+            } else if wasAiming, model.aimingID != nil, outcome.prompts {
+                // A prompt opens next and takes the keyboard; it resumes aiming itself.
             } else if wasAiming, model.aimingID != nil {
                 if pausedAiming, !aimingKeys.isActive { aimingKeys.begin() }
                 aimChanged()
@@ -1724,7 +1744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MenuKeyMapper(prefs: store.prefs).whileOpen {
             menu.popUp(positioning: nil, at: screenPoint, in: nil)
         }
-        if !renaming, let previous, previous.processIdentifier != getpid() { previous.activate() }
+        if !outcome.prompts, let previous, previous.processIdentifier != getpid() { previous.activate() }
     }
 
     /// Top-left corner (screen coordinates, as `NSMenu.popUp(…in: nil)` takes it) of a menu of
@@ -1789,22 +1809,169 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in self?.toast?.showCentred(title: title, subtitle: subtitle) }
     }
 
+    // MARK: - Preferred sizes
+
+    /// The menu that sets the windows' preferred size, opened by its shortcut: W, H and R ask for
+    /// a width, height or ratio, 1-5 pick a common ratio and 0 none.
+    private func showSizeMenu(for windows: [ManagedWindow]) {
+        guard let first = windows.first else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let title = first.displayTitle.count > 48 ? first.displayTitle.prefix(47) + "…" : first.displayTitle
+        menu.addItem(.sectionHeader(title: windows.count == 1 ? title : "\(windows.count) windows"))
+        let outcome = MenuOutcome()
+        addSizeItems(to: menu, for: windows, keys: true, outcome: outcome)
+        Diagnostics.note("size menu for \(windows.map(\.id))")
+        popUp(menu, beside: first, outcome: outcome)
+    }
+
+    /// The choices of preferred size for these windows, then the same for all of their app's.
+    private func addSizeItems(to menu: NSMenu, for windows: [ManagedWindow], keys: Bool, outcome: MenuOutcome) {
+        guard let first = windows.first else { return }
+        let sizes = PreferredSizes.shared
+        let own = Set(windows.map { sizes.size(for: $0) })
+        addSizeChoices(to: menu, current: own.count == 1 ? .some(own.first!) : nil, keys: keys,
+                       about: first, outcome: outcome) { [weak self] size in
+            for window in windows { sizes.set(size, forWindow: window.id, app: PreferredSizes.app(of: window)) }
+            self?.preferredSizeSet(size, for: windows,
+                                   subtitle: windows.count == 1 ? first.displayTitle : "\(windows.count) windows")
+        }
+        let app = PreferredSizes.app(of: first)
+        guard windows.allSatisfy({ PreferredSizes.app(of: $0) == app }) else { return }
+        menu.addItem(.separator())
+        let item = NSMenuItem(title: "All \(first.appName) Windows", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        addSizeChoices(to: submenu, current: .some(sizes.appSize(app)), keys: false,
+                       about: first, outcome: outcome) { [weak self] size in
+            guard let self else { return }
+            let all = self.model.windows.filter { PreferredSizes.app(of: $0) == app }
+            sizes.set(size, forApp: app, windows: all.map(\.id))
+            self.preferredSizeSet(size, for: all, subtitle: "All \(first.appName) windows")
+        }
+        item.submenu = submenu
+        menu.addItem(item)
+    }
+
+    /// - Parameter current: the size in force, to be ticked; nil when the windows' differ.
+    private func addSizeChoices(to menu: NSMenu, current: PreferredSize??, keys: Bool, about window: ManagedWindow,
+                                outcome: MenuOutcome, pick: @escaping (PreferredSize?) -> Void) {
+        func add(_ title: String, key: String, ticked: Bool, _ handler: @escaping () -> Void) {
+            let item = MarkMenuItem(title: title, handler: handler)
+            if keys {
+                item.keyEquivalent = key
+                item.keyEquivalentModifierMask = []
+            }
+            item.state = ticked ? .on : .off
+            menu.addItem(item)
+        }
+        let size = current ?? nil
+        for (kind, key) in zip(PreferredSize.Kind.allCases, ["w", "h", "r"]) {
+            let ticked = size?.kind == kind
+            let title = ticked ? "\(kind.title) (\(size!.text))…" : "\(kind.title)…"
+            add(title, key: key, ticked: ticked) { [weak self] in
+                outcome.prompts = true
+                // After the menu has closed, so the alert is not run from inside its tracking loop.
+                DispatchQueue.main.async { self?.promptForSize(kind, current: size, about: window, pick: pick) }
+            }
+        }
+        menu.addItem(.separator())
+        for (index, ratio) in PreferredSize.commonRatios.enumerated() {
+            add(ratio.title, key: "\(index + 1)", ticked: size == ratio.size) {
+                outcome.picked = true
+                pick(ratio.size)
+            }
+        }
+        menu.addItem(.separator())
+        add("No Preferred Size", key: "0", ticked: current == .some(nil)) {
+            outcome.picked = true
+            pick(nil)
+        }
+    }
+
+    /// Asks for a width, height or ratio, starting from the one in force or the window's own.
+    private func promptForSize(_ kind: PreferredSize.Kind, current: PreferredSize?, about window: ManagedWindow,
+                               pick: @escaping (PreferredSize?) -> Void) {
+        let frame = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id)
+        let start = current?.kind == kind ? current : frame.map { PreferredSize.measured(kind, of: $0.size) }
+        let info = kind == .ratio ? "Width to height, such as 16:9 or 1.5." : "In points, from 100 to 10000."
+        var invalid = false
+        prompt("Preferred \(kind.title.lowercased())",
+               info: info + " Tiling and declutter aim for it; you can still resize the window freely.",
+               value: start?.text ?? "", placeholder: kind == .ratio ? "16:9" : "1200", about: window) { text in
+            guard let size = PreferredSize.parse(text, as: kind) else {
+                invalid = true
+                return
+            }
+            pick(size)
+        }
+        if invalid {
+            NSSound.beep()
+            DispatchQueue.main.async { [weak self] in
+                self?.promptForSize(kind, current: current, about: window, pick: pick)
+            }
+        }
+    }
+
+    /// A new preferred size takes effect at once, and is said in a popup.
+    private func preferredSizeSet(_ size: PreferredSize?, for windows: [ManagedWindow], subtitle: String) {
+        Diagnostics.note("preferred size \(size?.label ?? "none") for \(windows.map(\.id))")
+        toastAfterMenu(title: size.map { "Preferred size: \($0.label)" } ?? "No preferred size", subtitle: subtitle)
+        refitToPreferredSizes(windows)
+    }
+
+    /// Gives those of the windows in view the size they prefer: one on its own is resized where it
+    /// stands, one in a layout has the layout made again around it.
+    private func refitToPreferredSizes(_ windows: [ManagedWindow]) {
+        let onScreen = WindowTiler.onScreenWindowIDs()
+        let outer = CGFloat(store.prefs.tileOuterGap)
+        var layouts = Set<Int>()
+        for var window in windows where onScreen.contains(window.id) && !window.isMinimized {
+            if let group = model.tiledGroup(of: window.id) {
+                // With one of them fullscreen the layout is out of sight; it waits.
+                if !group.ids.contains(where: { $0 == model.maximizedID }) { layouts.insert(group.id) }
+                continue
+            }
+            guard let size = PreferredSizes.shared.size(for: window) else { continue }
+            window.element = window.element ?? WindowSpaceMover.element(for: window)
+            guard window.element != nil, let frame = WindowTiler.frame(of: window) else { continue }
+            let target = size.applied(to: frame, in: tilingArea(of: [window]).insetBy(dx: outer, dy: outer))
+            guard !WindowTiler.matches(frame, target) else { continue }
+            if model.maximizedID == window.id { model.endFocus() }
+            framesBeforeMaximize.removeValue(forKey: window.id)
+            WindowTiler.restore(window, to: target)
+        }
+        relayout(Array(layouts))
+    }
+
     /// Asks for a window's name in a small alert, then hands the keyboard back to the window.
     private func promptForName(of window: ManagedWindow) {
         let marks = WindowMarks.shared
+        prompt("Name this window",
+               info: "\(window.appName): \(window.title.isEmpty ? "untitled" : window.title)\nShown on the strip and on the window. Leave empty to remove.",
+               value: marks.name(for: window.id) ?? "",
+               placeholder: window.title.isEmpty ? window.appName : window.title, about: window) { name in
+            marks.setName(name, for: window.id)
+            Diagnostics.note("window \(window.id) named \(marks.name(for: window.id) ?? "(none)")")
+        }
+    }
+
+    /// Asks for a line of text about a window in a small alert, then hands the keyboard back.
+    private func prompt(_ title: String, info: String, value: String, placeholder: String,
+                        about window: ManagedWindow, save: (String) -> Void) {
         let alert = NSAlert()
-        alert.messageText = "Name this window"
-        alert.informativeText = "\(window.appName): \(window.title.isEmpty ? "untitled" : window.title)\nShown on the strip and on the window. Leave empty to remove."
+        alert.messageText = title
+        alert.informativeText = info
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = marks.name(for: window.id) ?? ""
-        field.placeholderString = window.title.isEmpty ? window.appName : window.title
+        field.stringValue = value
+        field.placeholderString = placeholder
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
         // The alert needs the keyboard: aiming's grab is paused meanwhile, and the app in front
         // gets the keyboard back after.
-        // (Coming from the mark menu, aiming's grab is already paused and stays so until here.)
+        // (Coming from a menu, aiming's grab is already paused and stays so until here.)
         let pausedAiming = model.aimingID != nil
         if aimingKeys.isActive { aimingKeys.end() }
         if model.aimingID != nil {
@@ -1817,8 +1984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         OwnWindows.presentModal(alert.window, focusing: field)
         let saved = alert.runModal() == .alertFirstButtonReturn
         if saved {
-            marks.setName(field.stringValue, for: window.id)
-            Diagnostics.note("window \(window.id) named \(marks.name(for: window.id) ?? "(none)")")
+            save(field.stringValue)
         }
         if let previous, previous.processIdentifier != getpid() {
             previous.activate()
@@ -2162,7 +2328,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var moved: [ManagedWindow] = []
         for (screen, entries) in byScreen {
             let area = tilingArea(on: NSScreen.screens[screen]).insetBy(dx: gaps.outer, dy: gaps.outer)
-            let frames = Declutter.arrange(entries.map(\.frame), in: area, gap: max(gaps.inner, 0))
+            let preferred = entries.map { PreferredSizes.shared.size(for: $0.window) }
+            // A tiled window already has as much of its preferred size as its layout could give it.
+            let starts = zip(entries, preferred).map { entry, size in
+                model.tiledGroup(of: entry.window.id) == nil ? size?.applied(to: entry.frame, in: area) ?? entry.frame : entry.frame
+            }
+            let frames = Declutter.arrange(starts, in: area, gap: max(gaps.inner, 0), preferred: preferred)
             for (entry, target) in zip(entries, frames) where !WindowTiler.matches(entry.frame, target) {
                 // A window given a new place by hand is no longer the fullscreen or maximized one.
                 if model.maximizedID == entry.window.id { model.endFocus() }
@@ -2618,7 +2789,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if landing.fills {
             WindowTiler.fill(window, in: targetArea, gaps: WindowTiler.Gaps(prefs: store.prefs))
         } else {
-            WindowTiler.restore(window, to: landing.frame)
+            let size = PreferredSizes.shared.size(for: window)
+            WindowTiler.restore(window, to: size?.applied(to: landing.frame, in: targetArea) ?? landing.frame)
         }
     }
 
@@ -2969,6 +3141,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard words.count >= 3, let id = CGWindowID(words[1]) else { return }
             WindowMarks.shared.setTint(WindowTint(rawValue: String(words[2])), for: id)
             WindowMarks.shared.setName(words.dropFirst(3).joined(separator: " "), for: id)
+        case "size":
+            // `size <id> <width|height|ratio|none> [value] [app]`: the preferred size of a window, or
+            // of all its app's.
+            guard words.count >= 3, let id = CGWindowID(words[1]),
+                  let window = model.windows.first(where: { $0.id == id }) else { return }
+            let kind = PreferredSize.Kind.allCases.first { $0.title.lowercased() == words[2] }
+            let size = kind.flatMap { PreferredSize.parse(words.count > 3 ? String(words[3]) : "", as: $0) }
+            guard size != nil || words[2] == "none" else { return }
+            let app = PreferredSizes.app(of: window)
+            if words.last == "app" {
+                let all = model.windows.filter { PreferredSizes.app(of: $0) == app }
+                PreferredSizes.shared.set(size, forApp: app, windows: all.map(\.id))
+                preferredSizeSet(size, for: all, subtitle: window.appName)
+            } else {
+                PreferredSizes.shared.set(size, forWindow: id, app: app)
+                preferredSizeSet(size, for: [window], subtitle: window.displayTitle)
+            }
         case "stall":
             // `stall <seconds>`: blocks the main thread on purpose, to check `HangWatchdog`.
             Thread.sleep(forTimeInterval: min(Double(words.dropFirst().first ?? "") ?? 2, 10))
@@ -3165,6 +3354,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// A menu item that runs a closure, so a menu can be built inline.
+/// What came of a window's menu, which decides how aiming goes on once it has closed.
+private final class MenuOutcome {
+    /// A prompt opens next; it takes the keyboard and resumes aiming itself.
+    var prompts = false
+    /// Something was picked, which is the end of the job: aiming closes after it, rather than
+    /// coming back with its layout menu or popup as it does when the menu is dismissed.
+    var picked = false
+}
+
 private final class MarkMenuItem: NSMenuItem {
     private let handler: () -> Void
 

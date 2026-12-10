@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import SwiftUI
 
@@ -7,12 +8,14 @@ extension ShowcasedFeature {
     var symbol: String {
         switch self {
         case .monitorBrackets: return "display.2"
+        case .preferredSize: return "arrow.left.and.right.square"
         }
     }
 
     var title: String {
         switch self {
         case .monitorBrackets: return "Step between monitors"
+        case .preferredSize: return "Preferred window sizes (test feature)"
         }
     }
 
@@ -24,6 +27,11 @@ extension ShowcasedFeature {
                 "\(model.combo(.previousMonitor)) and \(model.combo(.nextMonitor)) go to the monitor on the left or the right, like [ and ] step along the queue. Past the last monitor they come round to the first.",
                 "Add Shift to take the window along: \(model.combo(.sendToPreviousMonitor)) and \(model.combo(.sendToNextMonitor)).",
                 "Change them in Settings › Shortcuts.",
+            ]
+        case .preferredSize:
+            return [
+                "Give a window the width, height or ratio you like it at: press \(model.combo(.preferredSize)), then W, H or R, or right-click its icon on the strip. You can do it for all of an app's windows too, and that is remembered.",
+                "Tiling and \(model.combo(.declutter)) then aim for that size and share the rest among the other windows, getting as close as they can when there isn't room. Resize the window yourself whenever you like.",
             ]
         }
     }
@@ -43,6 +51,16 @@ extension ShowcasedFeature {
                            preview: [.wait(0.9), .action(.nextMonitor), .wait(1.3), .action(.nextMonitor), .wait(1.3),
                                      .action(.nextMonitor), .wait(1.4), .action(.previousMonitor), .wait(1.4),
                                      .action(.sendToNextMonitor), .wait(1.6), .action(.sendToPreviousMonitor), .wait(1.6)])
+        case .preferredSize:
+            let size = model.combo(.preferredSize), declutter = model.combo(.declutter)
+            return TourTip(id: rawValue, symbol: symbol, title: title,
+                           goals: [.init(keys: size, event: .sizedWindow), .init(keys: declutter, event: .decluttered)],
+                           text: "\(size) sets a window's preferred size; tiling and declutter aim for it.",
+                           hint: "\(size) then W, H or R, and \(declutter)",
+                           setup: SimSetup(windows: [.safari, .notes, .terminal], tiled: [1, 2, 3]),
+                           preview: [.wait(1), .action(.preferredSize), .wait(1.4), .press(kVK_ANSI_W), .wait(1.8),
+                                     .action(.cycleNext), .wait(0.9), .action(.preferredSize), .wait(1.2),
+                                     .press(kVK_ANSI_H), .wait(1.8), .action(.declutter), .wait(2)])
         }
     }
 }
@@ -344,9 +362,13 @@ final class WhatsNewWindowController: NSWindowController, NSWindowDelegate {
             }
             model.finishDemo()
             snap("\(index)-\(feature.rawValue)-turn")
-            for goal in [HotkeyAction.nextMonitor, .previousMonitor, .sendToNextMonitor, .sendToPreviousMonitor] {
+            let tries: [TourModel.DemoStep] = switch feature {
+            case .monitorBrackets: [.action(.nextMonitor), .action(.previousMonitor), .action(.sendToNextMonitor), .action(.sendToPreviousMonitor)]
+            case .preferredSize: [.action(.preferredSize), .press(kVK_ANSI_W), .action(.declutter)]
+            }
+            for step in tries {
                 model.takeOver()
-                model.run(.action(goal))
+                model.run(step)
             }
             snap("\(index)-\(feature.rawValue)-tried")
         }

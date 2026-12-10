@@ -233,6 +233,7 @@ enum HotkeyAction: String, Codable, CaseIterable, Identifiable {
     case moveToEmptySpace
     case labelWindow
     case cycleWindowColour
+    case preferredSize
     case bindWindowKey, bindAppKey, jumpToKey
     case space1, space2, space3, space4, space5, space6, space7, space8, space9
     case moveToSpace1, moveToSpace2, moveToSpace3, moveToSpace4, moveToSpace5
@@ -273,6 +274,7 @@ enum HotkeyAction: String, Codable, CaseIterable, Identifiable {
         case .moveToEmptySpace: return "Move window to the nearest empty workspace"
         case .labelWindow: return "Name or colour the window, or every aimed one (then 1–9 picks a colour, N names)"
         case .cycleWindowColour: return "Give the window, or every aimed one, the next colour"
+        case .preferredSize: return "Set the window's preferred size (then W width, H height, R ratio)"
         case .bindWindowKey: return "Bind the window to a key (then press the key)"
         case .bindAppKey: return "Bind the app to a key (then press the key)"
         case .jumpToKey: return "Jump to a bound window or app (then press its key)"
@@ -340,7 +342,7 @@ enum HotkeyAction: String, Codable, CaseIterable, Identifiable {
         [.cyclePrevious, .cycleNext, .moveLeft, .moveRight, .moveToStart, .moveToEnd, .sortByWorkspace,
          .toggleMaximize, .maximizeWindow, .minimizeWindow, .declutter, .toggleGroup, .toggleGroupLock, .closeWindow, .search,
          .openLauncher, .openRaycastCommand, .showOverview, .toggleInvisibleStrip, .toggleRecording, .screenshotWindow,
-         .goToEmptySpace, .moveToEmptySpace, .labelWindow, .cycleWindowColour, .bindWindowKey, .bindAppKey, .jumpToKey]
+         .goToEmptySpace, .moveToEmptySpace, .labelWindow, .cycleWindowColour, .preferredSize, .bindWindowKey, .bindAppKey, .jumpToKey]
     }
 
     /// What a double tap of the super key can be bound to: anything that makes sense with no window
@@ -392,6 +394,8 @@ enum HotkeyAction: String, Codable, CaseIterable, Identifiable {
         // T for tag: a name and a colour.
         case .labelWindow: return KeyCombo(keyCode: kVK_ANSI_T, modifiers: superMask)
         case .cycleWindowColour: return KeyCombo(keyCode: kVK_ANSI_T, modifiers: superMask | shift)
+        // S for size; Control keeps ⌥S from typing ś with Option as the super key.
+        case .preferredSize: return KeyCombo(keyCode: kVK_ANSI_S, modifiers: superMask | UInt32(controlKey))
         // Bind with B, the app with Shift too; J jumps.
         case .bindWindowKey: return KeyCombo(keyCode: kVK_ANSI_B, modifiers: superMask)
         case .bindAppKey: return KeyCombo(keyCode: kVK_ANSI_B, modifiers: superMask | shift)

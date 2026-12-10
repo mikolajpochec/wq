@@ -8,6 +8,8 @@ import Foundation
 enum ShowcasedFeature: String, CaseIterable, Codable {
     /// super-Control-[ / ] to the monitor on the left or right, with Shift taking the window along.
     case monitorBrackets
+    /// super-Control-S: a width, height or ratio for a window that tiling and decluttering aim for.
+    case preferredSize
 
     /// The flags a fresh install starts with: every feature counts as seen, since a new user meets
     /// them in the tour and the docs instead.

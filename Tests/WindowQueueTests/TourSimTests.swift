@@ -222,9 +222,38 @@ final class TourSimTests: XCTestCase {
         let older = try JSONDecoder().decode(Preferences.self, from: Data("{}".utf8))
         XCTAssertEqual(ShowcasedFeature.unseen(in: older.seenNewFeatures), ShowcasedFeature.allCases)
         var seen = older
-        seen.seenNewFeatures[ShowcasedFeature.monitorBrackets.rawValue] = true
+        for feature in ShowcasedFeature.allCases { seen.seenNewFeatures[feature.rawValue] = true }
         let again = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(seen))
         XCTAssertTrue(ShowcasedFeature.unseen(in: again.seenNewFeatures).isEmpty, "the flag survives a save")
+    }
+
+    func testAPreferredSizeIsSetWithTheKeyAfterTheShortcutAndTilingAimsForIt() throws {
+        let sim = TourSim()
+        sim.animated = false
+        sim.reset(SimSetup(windows: [.safari, .notes], tiled: [1, 2]))
+        let area = CGRect(x: 0, y: 0, width: 600, height: 300)
+        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, 294)
+        press(sim, kVK_ANSI_S, [.option, .control])
+        XCTAssertNotNil(sim.markPrompt)
+        XCTAssertFalse(sim.done.contains(.sizedWindow), "not before one is picked")
+        press(sim, kVK_ANSI_W)
+        XCTAssertTrue(sim.done.contains(.sizedWindow))
+        let wide = sim.frames(in: area)
+        XCTAssertGreaterThan(try XCTUnwrap(wide[1]).width, 350)
+        XCTAssertLessThan(try XCTUnwrap(wide[2]).width, 250)
+        press(sim, kVK_ANSI_S, [.option, .control])
+        press(sim, kVK_ANSI_0)
+        XCTAssertEqual(try XCTUnwrap(sim.frames(in: area)[1]).width, 294)
+    }
+
+    func testThePreferredSizeShowcaseCanBeFinished() {
+        let store = PreferencesStore()
+        let model = TourModel(store: store) { model in ShowcasedFeature.allCases.map { $0.tip(model) } }
+        let tip = ShowcasedFeature.preferredSize.tip(model)
+        model.sim.animated = false
+        model.sim.reset(tip.setup)
+        for step in tip.preview { model.run(step) }
+        XCTAssertTrue(tip.isDone(model.sim.done), "\(model.sim.done)")
     }
 
     func testMonitorBracketsStepLeftAndRightAndCarryTheWindow() {
