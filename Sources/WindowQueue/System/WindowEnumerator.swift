@@ -28,6 +28,12 @@ final class WindowEnumerator {
     var onWindowSettled: ((AXUIElement) -> Void)?
     /// Told when a window's frame changed by hand: a move or a resize, never a focus change.
     var onWindowFrameChanged: ((AXUIElement) -> Void)?
+    /// Told the moment an app makes a new standard window, before any enumeration has seen it, so
+    /// it can be put where it belongs before it has been on show anywhere else for long.
+    var onWindowCreated: ((AXUIElement, CGWindowID, pid_t) -> Void)?
+    /// Whether `onWindowCreated` is waiting for a window. A freshly launched app's notifications do
+    /// not arrive at first, so while this holds its window list is watched instead.
+    var awaitsNewWindow: () -> Bool = { false }
 
     /// A window that took focus before we had it in the queue, adopted once it appears.
     private var pendingExternalFocusID: CGWindowID?
@@ -521,6 +527,11 @@ final class WindowEnumerator {
         }
         if notification == kAXWindowCreatedNotification {
             noteWindowOpening(element)
+            var pid: pid_t = 0
+            if let onWindowCreated, isStandardWindow(element),
+               let id = AXPrivate.windowID(of: element), AXUIElementGetPid(element, &pid) == .success {
+                onWindowCreated(element, id, pid)
+            }
         }
         if notification == kAXFocusedWindowChangedNotification,
            let id = AXPrivate.windowID(of: element) {
@@ -593,6 +604,22 @@ final class WindowEnumerator {
 
     // MARK: - Workspace notifications
 
+    /// Looks at a just-launched app's windows every 50 ms (for up to 5 s) and reports the first
+    /// standard one, which its own created notification would come too early to be heard for.
+    private func watchForFirstWindow(of pid: pid_t, app: NSRunningApplication, tries: Int = 0) {
+        guard tries < 100, !app.isTerminated, awaitsNewWindow() else { return }
+        let window = AXPrivate.application(pid)
+            .attribute(kAXWindowsAttribute, as: [AXUIElement].self)?
+            .first { isStandardWindow($0) && AXPrivate.windowID(of: $0) != nil }
+        if let window, let id = AXPrivate.windowID(of: window) {
+            onWindowCreated?(window, id, pid)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.watchForFirstWindow(of: pid, app: app, tries: tries + 1)
+        }
+    }
+
     @objc private func appLaunched(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         RunningApps.forgetPolicy(of: app)
@@ -600,6 +627,7 @@ final class WindowEnumerator {
         scheduleRefresh()
         guard let pid = RunningApps.pid(of: app) else { return }
         registerObserver(for: pid)
+        if awaitsNewWindow() { watchForFirstWindow(of: pid, app: app) }
         // An app that has only just launched accepts the registration but never delivers: its
         // accessibility side is not up yet. Register again once it has had time to start.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in

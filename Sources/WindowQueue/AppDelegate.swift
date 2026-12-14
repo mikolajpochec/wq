@@ -467,6 +467,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.lastMouseUp = Date()
             }
             enumerator.onActiveSpaceChanged = { [weak self] in self?.keepHeldWorkspace() }
+            enumerator.onWindowCreated = { [weak self] element, id, pid in
+                self?.launchedWindowCreated(element, id: id, pid: pid)
+            }
+            enumerator.awaitsNewWindow = { [weak self] in self?.launchTarget != nil }
             self.enumerator = enumerator
             enumerator.start()
             strip.start()
@@ -2796,44 +2800,122 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Where a launcher was opened from. macOS puts an app's new window on the screen the app last
     /// used (or the launcher's), so the next window to open is brought to the monitor worked on.
-    private var launchTarget: (display: CGDirectDisplayID, at: Date)?
+    /// `shown` is the desktop each display had on show then, to undo a slide the launch caused.
+    private var launchTarget: (display: CGDirectDisplayID, at: Date, shown: [String: UInt64])?
 
     private func noteLaunch() {
-        launchTarget = NSScreen.screens.count > 1 ? workedOnDisplay().map { ($0, Date()) } : nil
+        guard NSScreen.screens.count > 1, let display = workedOnDisplay() else {
+            launchTarget = nil
+            return
+        }
+        launchTarget = (display, Date(), SpacesBridge.shared.shownSpaceByDisplay)
     }
 
-    private func placeLaunched(_ arrived: [ManagedWindow], attempt: Int = 0) {
+    /// An app made a window while a launch is pending: it is taken to the monitor worked on right
+    /// away, before it has been drawn for long where macOS put it. If it cannot be read yet, the
+    /// enumeration's arrival path tries again.
+    private func launchedWindowCreated(_ element: AXUIElement, id: CGWindowID, pid: pid_t) {
+        guard launchTarget != nil, pid != getpid() else { return }
+        let app = NSRunningApplication(processIdentifier: pid)
+        let window = ManagedWindow(id: id, element: element, pid: pid,
+                                   appName: app?.localizedName ?? "pid \(pid)",
+                                   bundleID: app?.bundleIdentifier, title: "", isMinimized: false,
+                                   spaceID: nil)
+        // Palettes and other small helper windows come and go with their app; only real windows count.
+        guard let frame = WindowTiler.frame(of: window), frame.width >= 120, frame.height >= 80 else { return }
+        placeLaunched([window], early: true)
+    }
+
+    private func placeLaunched(_ arrived: [ManagedWindow], attempt: Int = 0, early: Bool = false) {
         guard let target = launchTarget else { return }
         guard Date().timeIntervalSince(target.at) < 20 else {
             launchTarget = nil
             return
         }
         guard var window = arrived.first(where: { !$0.isMinimized }) else { return }
-        launchTarget = nil
         window.element = window.element ?? WindowSpaceMover.element(for: window)
         guard window.element != nil,
               let frame = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id),
               let source = Monitors.screen(containing: frame),
               let screen = NSScreen.screens.first(where: { Monitors.displayID(of: $0) == target.display })
         else {
+            // Left for the enumeration to pick up when it sees the window.
+            if early { return }
             // A window just made may not answer yet; give it a moment once.
             if attempt == 0 {
-                launchTarget = target
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     self?.placeLaunched([window], attempt: 1)
                 }
+            } else {
+                launchTarget = nil
             }
             return
         }
-        guard source != screen else { return }
-        Diagnostics.note("launched \(window.appName) id=\(window.id) opened on \(source.localizedName), "
-                         + "moving to \(screen.localizedName)")
+        launchTarget = nil
+        // Read before the move: once on the target display the window is on its desktop instead.
+        let opened = SpacesBridge.shared.allSpaces(forWindow: window.id).first.flatMap { space in
+            SpacesBridge.displayUUID(of: source).map { LaunchPlacement.Opened(display: $0, space: space) }
+        }
+        let restore = SpacesBridge.displayUUID(of: screen).map {
+            LaunchPlacement.spacesToRestore(before: target.shown, now: SpacesBridge.shared.shownSpaceByDisplay,
+                                            target: $0, opened: opened)
+        } ?? [:]
+        if source != screen {
+            Diagnostics.note("launched \(window.appName) id=\(window.id) opened on \(source.localizedName), "
+                             + "moving to \(screen.localizedName)\(early ? " at creation" : "")")
+            move(window, from: source, to: screen)
+            // An app can still put its new window where it remembers having one; take it back once.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, let frame = WindowTiler.frame(of: window),
+                      let now = Monitors.screen(containing: frame), now != screen else { return }
+                Diagnostics.note("launched \(window.appName) id=\(window.id) went back to \(now.localizedName)")
+                self.move(window, from: now, to: screen)
+            }
+        }
+        if !restore.isEmpty { restoreDesktops(restore, keeping: window) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.enumerator?.refresh()
+        }
+    }
+
+    private func move(_ window: ManagedWindow, from source: NSScreen, to screen: NSScreen) {
+        guard let frame = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id) else { return }
         let sourceArea = tilingArea(on: source), targetArea = tilingArea(on: screen)
         relocate(window, MonitorPlanner.relocate(frame, from: sourceArea, to: targetArea,
                                                  gaps: WindowTiler.Gaps(prefs: store.prefs)),
                  from: sourceArea, toArea: targetArea)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.enumerator?.refresh()
+    }
+
+    /// Puts back the desktops a launch slid other monitors to. Activating an app whose windows are
+    /// all on hidden desktops makes macOS go to one of them, which nobody asked for; the slide is
+    /// let finish first, then each display is switched back, and the launched window gets the
+    /// keyboard again, since switching a desktop hands it to that monitor.
+    private func restoreDesktops(_ restore: [String: UInt64], keeping window: ManagedWindow, waited: Int = 0) {
+        let shown = SpacesBridge.shared.shownSpaceByDisplay
+        let sliding = restore.contains { display, space in shown[display] == space }
+        // The slide only shows once it is over; switching mid-slide can be lost.
+        if sliding, waited < 8 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.restoreDesktops(restore, keeping: window, waited: waited + 1)
+            }
+            return
+        }
+        let desktops = SpacesBridge.shared.userSpaceIDs
+        var delay = 0.0
+        for (display, space) in restore.sorted(by: { $0.key < $1.key }) where shown[display] != space {
+            guard let index = desktops.firstIndex(of: space) else { continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                Diagnostics.note("launch slid \(display) to \(shown[display].map(String.init) ?? "?"), "
+                                 + "putting back desktop \(index + 1)")
+                if !SpaceSwitcher.sendSystemShortcut(index: index + 1, toSpace: space) {
+                    SpaceSwitcher.jump(toSpace: space)
+                }
+            }
+            delay += 0.35
+        }
+        guard delay > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.25) {
+            WindowFocuser.bringToFront(pid: window.pid, windowID: window.id)
         }
     }
 

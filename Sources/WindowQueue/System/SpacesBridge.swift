@@ -202,6 +202,13 @@ final class SpacesBridge {
         displays().contains { $0.currentSpaceID == space }
     }
 
+    /// The space on show on each display, keyed by display UUID.
+    var shownSpaceByDisplay: [String: UInt64] {
+        var result: [String: UInt64] = [:]
+        for display in displays() { result[display.identifier] = display.currentSpaceID }
+        return result
+    }
+
     /// The space on show on each display, desktops and fullscreen spaces alike.
     var spacesOnShow: [UInt64] {
         displays().compactMap(\.currentSpaceID)
