@@ -1581,7 +1581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .launch(let bundleID):
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { fallthrough }
             Diagnostics.note("quick jump key=\(keyCode) launches \(bundleID)")
-            noteLaunch()
+            noteLaunch(direct: true)
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         case .gone:
             toast?.showCentred(title: "“\(mark.title)” is gone", subtitle: "Bind the key again to reuse it")
@@ -2800,15 +2800,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Where a launcher was opened from. macOS puts an app's new window on the screen the app last
     /// used (or the launcher's), so the next window to open is brought to the monitor worked on.
-    /// `shown` is the desktop each display had on show then, to undo a slide the launch caused.
-    private var launchTarget: (display: CGDirectDisplayID, at: Date, shown: [String: UInt64])?
+    /// `shown` is the desktop each display had on show then, to undo a slide the launch caused;
+    /// `focus` is what had the focus then, to tell whether the user has gone elsewhere since.
+    private var launchTarget: (display: CGDirectDisplayID, at: Date, shown: [String: UInt64],
+                               focus: LaunchFocus.Launch)?
 
-    private func noteLaunch() {
-        guard NSScreen.screens.count > 1, let display = workedOnDisplay() else {
-            launchTarget = nil
-            return
+    /// - Parameter direct: the shortcut opens the app itself, rather than a launcher to pick one in.
+    private func noteLaunch(direct: Bool = false) {
+        launchTarget = workedOnDisplay().map { display in
+            (display, Date(), SpacesBridge.shared.shownSpaceByDisplay,
+             LaunchFocus.Launch(selectedID: model.selectedID, steeringTo: WindowFocuser.pendingTargetID,
+                                isDirect: direct))
         }
-        launchTarget = (display, Date(), SpacesBridge.shared.shownSpaceByDisplay)
+    }
+
+    /// Gives a launched window the keyboard and the selection. It is fronted at once and selected
+    /// as soon as the queue lists it, which takes an enumeration.
+    private func bringUpLaunched(_ window: ManagedWindow, launchedAt: Date, focus launch: LaunchFocus.Launch) {
+        let arrived = Date()
+        let launchDate = NSRunningApplication(processIdentifier: window.pid)?.launchDate
+        var fronted = false
+        func look() {
+            let now = Date()
+            // A window that never makes it into the queue (a splash screen, say) is let go.
+            guard now.timeIntervalSince(arrived) < 5, launchTarget == nil else { return }
+            let step = LaunchFocus.step(.init(
+                windowID: window.id, windowPID: window.pid,
+                isNewProcess: launchDate.map { $0 >= launchedAt } ?? false,
+                frontmostPID: RunningApps.frontmostPID,
+                selectedID: model.selectedID, selectedPID: model.selectedWindow?.pid,
+                steeringTo: WindowFocuser.pendingTargetID, isAiming: model.aimingID != nil,
+                sinceLaunch: now.timeIntervalSince(launchedAt), sinceArrival: now.timeIntervalSince(arrived)),
+                                        launch: launch)
+            switch step {
+            case .standDown:
+                Diagnostics.note("launched \(window.appName) id=\(window.id) left without focus")
+                return
+            case .bringUp:
+                if var listed = model.windows.first(where: { $0.id == window.id }) {
+                    // The enumeration may have read its desktop before it was moved to this one.
+                    listed.spaceID = SpacesBridge.shared.allSpaces(forWindow: window.id).first ?? listed.spaceID
+                    Diagnostics.note("bring up launched \(window.appName) id=\(window.id)")
+                    model.select(id: listed.id, announce: false)
+                    focus(listed)
+                    return
+                }
+                if !fronted {
+                    fronted = true
+                    WindowFocuser.bringToFront(pid: window.pid, windowID: window.id)
+                    enumerator?.refresh()
+                }
+            case .wait:
+                break
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { look() }
+        }
+        look()
     }
 
     /// An app made a window while a launch is pending: it is taken to the monitor worked on right
@@ -2873,6 +2920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if !restore.isEmpty { restoreDesktops(restore, keeping: window) }
+        bringUpLaunched(window, launchedAt: target.at, focus: target.focus)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.enumerator?.refresh()
         }

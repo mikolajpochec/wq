@@ -661,19 +661,34 @@ final class WindowEnumerator {
         // Some applications only honour the request while they are frontmost; the next refresh
         // asks again, off the main thread.
         accessibilityEnabledPIDs.remove(pid)
+        // An app just started is activated before it has a window, and its focus notice comes before
+        // it can be heard, so its first window is asked for until it is there.
+        let isNew = app.launchDate.map { Date().timeIntervalSince($0) < 10 } ?? false
+        adoptFocusedWindow(of: pid, appElement: appElement, triesLeft: isNew ? 30 : 0)
+        scheduleRefresh()
+    }
+
+    /// Follows the focus to the window an activated app has focused. With `triesLeft` an app that
+    /// has none yet is asked again every 0.1 s, for as long as it stays in front.
+    private func adoptFocusedWindow(of pid: pid_t, appElement: AXUIElement, triesLeft: Int) {
         // Asked off the main thread: activation comes with every Space switch, while the app is
         // still busy drawing it, and waiting on its answer here holds up the strip's redraw.
         focusQueue.async { [weak self] in
-            guard let focused = appElement.attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
-            else { return }
-            let id = AXPrivate.windowID(of: focused)
+            let focused = appElement.attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
+            let id = focused.flatMap(AXPrivate.windowID(of:))
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.onWindowSettled?(focused)
-                if let id { self.adoptExternalFocus(id, element: focused) }
+                if let focused { self.onWindowSettled?(focused) }
+                if let focused, let id {
+                    self.adoptExternalFocus(id, element: focused)
+                } else if triesLeft > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                        guard RunningApps.frontmostPID == pid else { return }
+                        self?.adoptFocusedWindow(of: pid, appElement: appElement, triesLeft: triesLeft - 1)
+                    }
+                }
             }
         }
-        scheduleRefresh()
     }
 
     @objc private func activeSpaceChanged() {
