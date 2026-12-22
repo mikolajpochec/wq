@@ -58,7 +58,8 @@ always-on-top strip showing that list, and workspace switching by number.
   ratio instead, and `0` none. They add up, so a window can keep a width and a height at once;
   **Remove …** takes just one off.
   Tiling, declutter and moving to another monitor aim for it and share what is left among the other
-  windows, getting as close as they can when there isn't room. You can still resize the window by hand.
+  windows, getting as close as they can when there isn't room. Tiled windows always cover the whole
+  screen: when all of them prefer less, they grow in proportion. You can still resize the window by hand.
   It lasts until the window closes; under **All … Windows** it goes for every window of the app and is
   remembered. (A test feature.)
 - Fullscreening a window (`⌥F`, again to restore) also focuses the queue on it: it moves to the front of

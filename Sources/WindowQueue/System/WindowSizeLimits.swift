@@ -214,13 +214,14 @@ enum TileSolver {
     ///   - units: the layout's unit rects, origin top left.
     ///   - area: the room to share, in the same coordinates as the result.
     ///   - inset: room each cell leaves on every side, the half gap between windows.
-    ///   - preferred: the size each window should have where the others can make room for it.
+    ///   - preferred: the size each window should have where the others can make room for it. It only
+    ///     moves the cuts: every window still fills its cell, so that together they cover the area.
     /// - Returns: each window's frame.
     static func frames(units: [CGRect], limits: [SizeLimits], in area: CGRect, inset: CGFloat,
                        preferred: [PreferredSize?] = []) -> [CGRect] {
         let rooms = rooms(units: units, limits: limits, in: area, inset: inset, preferred: preferred)
         return rooms.indices.map { i in
-            centred(fitted(limits[i], preferred[safe: i] ?? nil, in: rooms[i].size), in: rooms[i])
+            centred(limits[i].fitted(in: rooms[i].size), in: rooms[i])
         }
     }
 
@@ -249,7 +250,7 @@ enum TileSolver {
             let effective = limits.indices.map { held.contains($0) ? SizeLimits.none : limits[$0] }
             let aims = limits.indices.map { held.contains($0) ? nil : preferred[safe: $0] ?? nil }
             let rooms = self.rooms(units: units, limits: effective, in: area, inset: inset, preferred: aims)
-            let sizes = rooms.indices.map { fitted(limits[$0], aims[$0], in: rooms[$0].size) }
+            let sizes = rooms.indices.map { limits[$0].fitted(in: rooms[$0].size) }
             // One at a time, the one reaching furthest past its room first: with that one out of
             // the way, the others may well fit.
             let reach = { (i: Int) in max(sizes[i].width - rooms[i].width, sizes[i].height - rooms[i].height) }
@@ -273,11 +274,6 @@ enum TileSolver {
             }
             return Plan(rooms: rooms, frames: frames, held: held)
         }
-    }
-
-    /// The size a window takes in its room: what it prefers, as far as its limits allow.
-    private static func fitted(_ limits: SizeLimits, _ preferred: PreferredSize?, in room: CGSize) -> CGSize {
-        limits.fitted(in: preferred?.box(in: room) ?? room)
     }
 
     private static func centred(_ size: CGSize, in room: CGRect) -> CGRect {
@@ -384,8 +380,12 @@ enum TileSolver {
                 extents = share(total, ranges: ranges, weights: weights)
             }
             var start = horizontal ? rect.minX : rect.minY
+            // Rounded only where a cell ends: rounding each on top of the last adds up to a point or
+            // more off the far edge.
+            var exact = start
             for (child, extent) in zip(children, extents) {
-                let end = (start + extent).rounded()
+                exact += extent
+                let end = exact.rounded()
                 let part = horizontal
                     ? CGRect(x: start, y: rect.minY, width: end - start, height: rect.height)
                     : CGRect(x: rect.minX, y: start, width: rect.width, height: end - start)
@@ -400,7 +400,8 @@ enum TileSolver {
     private static func usable(horizontal: Bool) -> CGFloat { horizontal ? 320 : 220 }
 
     /// Splits `total` so that each gets an extent within its aim if at all possible. The ranges are
-    /// what windows accept, the aims what they prefer. What cannot be had for everyone is given up
+    /// what windows accept, the aims what they prefer. Room that nobody asks for goes to those that
+    /// can grow, in proportion to what each asks for. What cannot be had for everyone is given up
     /// in proportion to how much each asks for, while nobody goes below `least` (or a good half of
     /// an even share, if that is less) for it.
     static func share(_ total: CGFloat, ranges: [ClosedRange<CGFloat>], aims: [ClosedRange<CGFloat>],
@@ -413,6 +414,10 @@ enum TileSolver {
             let low = min(max(aims[i].lowerBound, hard.lowerBound, floor), high)
             wanted.append(low...high)
             giving.append(min(max(hard.lowerBound, floor), low)...low)
+        }
+        if wanted.map(\.upperBound).reduce(0, +) < total {
+            let growing = zip(wanted, ranges).map { $0.upperBound...$1.upperBound }
+            return share(total, ranges: growing, weights: wanted.map { max($0.upperBound, 1) })
         }
         if wanted.map(\.lowerBound).reduce(0, +) <= total {
             return share(total, ranges: wanted, weights: weights)

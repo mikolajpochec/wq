@@ -215,17 +215,14 @@ struct PreferredSize: Codable, Hashable {
                              into: area)
     }
 
-    /// The extents that meet the preference along one axis, with `across` along the other, out of
-    /// those the window accepts.
+    /// The extents that meet the preference along one axis for a window that fills `across` along
+    /// the other, out of those the window accepts.
     func range(_ hard: ClosedRange<CGFloat>, horizontal: Bool, across: CGFloat) -> ClosedRange<CGFloat> {
         func clamp(_ value: CGFloat) -> CGFloat { min(max(value, hard.lowerBound), hard.upperBound) }
-        // In its shape the window has no use for more than this.
-        let cap = ratio.map { horizontal ? across * $0 : across / $0 }
-        if let aim = horizontal ? fullWidth : fullHeight {
-            let extent = clamp(min(aim, cap ?? aim))
-            return extent...extent
-        }
-        return cap.map { hard.lowerBound...clamp($0) } ?? hard
+        // What gives it its shape.
+        let shaped = ratio.map { horizontal ? across * $0 : across / $0 }
+        guard let aim = [horizontal ? fullWidth : fullHeight, shaped].compactMap({ $0 }).min() else { return hard }
+        return clamp(aim)...clamp(aim)
     }
 }
 

@@ -104,16 +104,16 @@ final class PreferredSizeTests: XCTestCase {
 
     func testTilingAimsForWidthAndHeightTogether() {
         let frames = tile(columns(2), [PreferredSize(width: 1000, height: 700), nil])
-        XCTAssertEqual(frames[0].size, CGSize(width: 1000, height: 700))
-        XCTAssertEqual(frames[1], CGRect(x: 1000, y: 0, width: 600, height: 1000))
+        XCTAssertEqual(frames, [CGRect(x: 0, y: 0, width: 1000, height: 1000), CGRect(x: 1000, y: 0, width: 600, height: 1000)],
+                       "the height has nobody to give the rest to")
         let rows = TileLayout.options(for: 2).first { $0.kind == "Rows" }!.frames
-        XCTAssertEqual(tile(rows, [PreferredSize(width: 1000, height: 700), nil])[0].size, CGSize(width: 1000, height: 700))
+        XCTAssertEqual(tile(rows, [PreferredSize(width: 1000, height: 700), nil])[0].size, CGSize(width: 1600, height: 700))
     }
 
     func testTilingAimsForASideAndARatioTogether() {
         XCTAssertEqual(tile(columns(2), [PreferredSize(width: 1000, ratio: 2), nil]).map(\.size),
-                       [CGSize(width: 1000, height: 500), CGSize(width: 600, height: 1000)])
-        XCTAssertEqual(tile(columns(2), [PreferredSize(height: 500, ratio: 2), nil])[0].size, CGSize(width: 1000, height: 500))
+                       [CGSize(width: 1000, height: 1000), CGSize(width: 600, height: 1000)])
+        XCTAssertEqual(tile(columns(2), [PreferredSize(height: 500, ratio: 2), nil])[0].size, CGSize(width: 1000, height: 1000))
     }
 
     func testDeclutterKeepsWidthAndHeightTogether() {
@@ -197,17 +197,51 @@ final class PreferredSizeTests: XCTestCase {
         XCTAssertEqual(frames[0].width + frames[1].width, 1600)
     }
 
-    func testPreferredHeightMovesRowsAndCentresInAColumn() {
+    func testPreferredHeightMovesRowsAndLeavesAColumnFull() {
         let rows = TileLayout.options(for: 2).first { $0.kind == "Rows" }!.frames
         XCTAssertEqual(tile(rows, [.height(700), nil]).map(\.height), [700, 300])
-        XCTAssertEqual(tile(columns(2), [.height(700), nil])[0], CGRect(x: 0, y: 150, width: 800, height: 700))
+        XCTAssertEqual(tile(columns(2), [.height(700), nil])[0], CGRect(x: 0, y: 0, width: 800, height: 1000))
     }
 
-    func testPreferredRatioIsKeptInsideTheCell() {
-        let frame = tile(columns(2), [.ratio(1), nil])[0]
-        XCTAssertEqual(frame.size, CGSize(width: 800, height: 800))
-        // A tall one needs less width, so its neighbour gets it.
+    func testPreferredRatioSetsTheWidthOfAColumn() {
+        XCTAssertEqual(tile(columns(2), [.ratio(1), nil]).map(\.size), [CGSize(width: 1000, height: 1000), CGSize(width: 600, height: 1000)])
         XCTAssertEqual(tile(columns(2), [.ratio(0.5), nil]).map(\.width), [500, 1100])
+    }
+
+    func testWindowsThatAllPreferLessShareTheWholeAreaInProportion() {
+        let same = PreferredSize(width: 400, height: 300)
+        XCTAssertEqual(tile(columns(2), [same, same]), columns(2).map {
+            CGRect(x: $0.minX * 1600, y: 0, width: 800, height: 1000)
+        })
+        XCTAssertEqual(tile(columns(2), [.width(400), .width(600)]).map(\.width), [640, 960])
+        let rows = TileLayout.options(for: 2).first { $0.kind == "Rows" }!.frames
+        XCTAssertEqual(tile(rows, [.height(300), .height(200)]).map(\.height), [600, 400])
+        XCTAssertEqual(tile(columns(2), [.ratio(0.25), .ratio(0.75)]).map(\.width), [400, 1200])
+    }
+
+    func testRoomNobodyPrefersGoesToTheWindowsThatCanGrow() {
+        let small = SizeLimits(max: CGSize(width: 500, height: 1000))
+        XCTAssertEqual(tile(columns(2), [.width(400), .width(400)], limits: [small, .none]).map(\.width), [500, 1100])
+    }
+
+    /// Whatever the windows prefer, a layout of windows that take any size leaves no hole.
+    func testTilingCoversTheWholeAreaWhateverIsPreferred() {
+        let wishes: [PreferredSize?] = [nil, .width(300), .width(1500), .height(250), .height(900), .ratio(0.3), .ratio(1), .ratio(3),
+                                        PreferredSize(width: 500, height: 400), PreferredSize(width: 900, ratio: 2)]
+        for count in 2...6 {
+            for layout in TileLayout.options(for: count) {
+                for start in wishes.indices {
+                    for step in 0..<wishes.count {
+                        let preferred = (0..<count).map { wishes[(start + $0 * step) % wishes.count] }
+                        let frames = tile(layout.frames, preferred)
+                        let covered = frames.map { $0.width * $0.height }.reduce(0, +)
+                        XCTAssertEqual(covered, area.width * area.height, accuracy: 1, "\(layout.name) \(preferred)")
+                        XCTAssertFalse(Declutter.overlaps(frames), "\(layout.name) \(preferred)")
+                        XCTAssertTrue(frames.allSatisfy(area.contains), "\(layout.name) \(preferred)")
+                    }
+                }
+            }
+        }
     }
 
     func testPreferenceInAGridKeepsItsColumnsInLine() {

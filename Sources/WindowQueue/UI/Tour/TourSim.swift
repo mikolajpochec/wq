@@ -328,7 +328,12 @@ final class TourSim: ObservableObject {
                 let limits = here.map { id in window(id)?.aspect.map { SizeLimits(aspect: $0) } ?? .none }
                 let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 6,
                                                preferred: here.map { preferredSize(of: $0, in: area) })
-                for (id, frame) in zip(here, frames) { out[id] = frame }
+                // Unlike tiling, decluttering leaves a window the size it prefers.
+                for (id, frame) in zip(here, frames) {
+                    let size = preferredSize(of: id, in: area)?.box(in: frame.size) ?? frame.size
+                    out[id] = fit(window(id), in: CGRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
+                                                         width: size.width, height: size.height))
+                }
             }
         }
         let order = here.filter(tiled.contains)
@@ -356,8 +361,8 @@ final class TourSim: ObservableObject {
         return size
     }
 
-    private func fit(_ window: SimWindow, in box: CGRect) -> CGRect {
-        guard let aspect = window.aspect else { return box }
+    private func fit(_ window: SimWindow?, in box: CGRect) -> CGRect {
+        guard let aspect = window?.aspect else { return box }
         let size = SizeLimits(aspect: aspect).fitted(in: box.size)
         return CGRect(x: box.midX - size.width / 2, y: box.midY - size.height / 2, width: size.width, height: size.height)
     }
