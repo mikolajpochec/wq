@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.7.0 (2026-12-23)
+
+**New**
+
+- **Commands of your own.** Give any shell command a shortcut, such as ⌥↩ for a new terminal window (`open -na Ghostty`). Add them in Settings › Shortcuts › Commands, or edit `~/.config/windowqueue/commands.json` by hand; a change to the file applies as soon as it is saved. Write `super` for the super key, and the shortcut follows it if you change it. They work in aiming mode too.
+- **Preferred window sizes (test feature).** Resize a window to your liking, then keep its current width, height or ratio. Press ⌃⌥S, or right-click its icon on the strip and choose **Preferred Size**. Tiling and declutter then aim for it and share the rest of the screen among the other windows. Set it for all of an app's windows and it is remembered after a restart.
+- **Monitor shortcuts work in aiming mode.** With windows aimed, super+⌃⇧Space sends them all to the next monitor, and super+⌃⇧[ / ] to the one on the left or right. Without ⇧, the focus moves there.
+- **Unbind a key.** Press super+J (or super+B), then ⌫, then a bound key to free it. Settings › Shortcuts › Bound keys lists every bound window and app, each with a button to remove it.
+
+**Moving windows**
+
+- **Moving a window to another workspace is instant and leaves the pointer alone.** The window goes straight there, on its own, even when its app has other windows elsewhere. Where macOS refuses the direct way, the Dock carries it along, also without the pointer. Holding the window by its title bar is only the last resort.
+- **More moves work.** A window can be sent to a workspace on another monitor, a tiled layout can move to another workspace as one, and moving a window past a group takes one press.
+
+**Selection and focus**
+
+- **The marked window is the one you type in.** After scrolling on the strip, closing a window you only aimed at, locking a group from aiming mode and in several other cases, another window could stay marked, and super+Q closed that one.
+- **Aiming never takes in a window you did not pick.** When windows closed, opened or changed workspace while you aimed at several, another one could join them, and super+Q would close that one too.
+- **The strip follows clicks in every app.** Some apps, Firefox-based browsers above all, can go on reporting a window closed long ago as the focused one, so a click didn't select the window you clicked.
+- **A new window gets the focus every time**, whether it was opened with a command, a quick mark or the launcher, and it lands on the monitor you're working on straight away.
+- **The next window comes up after a close**, and its tiled layout with it. Closing a window you aren't using leaves you where you are.
+- **Shortcuts pressed while a workspace is still sliding in act on the window you arrive at.** Close, fullscreen and the like used to hit the window you had just left.
+- **Coming back to a workspace selects the window you last used there**, also after a visit to an empty one.
+- **You are no longer pulled back** after closing a workspace's last window, or when you switch workspace right after changing, closing, moving or scrolling to a window.
+- **Clicks, ⌘Tab and shortcuts win.** WindowQueue no longer takes the keyboard back from a window you have just gone to, and with focus follows mouse the pointer no longer undoes a keyboard switch.
+
+**Queue, groups and bound keys**
+
+- **Popups stay out of the queue.** Find bars, tab previews and similar windows no longer get an entry of their own.
+- **Windows keep their place.** Hidden apps, native tabs and windows back from macOS fullscreen return to where they were, with their group, name, colour and size.
+- **Bound keys stay with their window** through title changes, native tabs, hiding and restarts.
+- **Clicks and drags on the strip are steady.** Clicks reach the right window with the strip enlarged or longer than the screen, a tiny drag no longer throws an icon several places, and sliding off a tile cancels the click.
+- **The window finder keeps up with your windows** while it is open, finds "Źródło" when you type "zrodlo", and lets go of the keyboard when you click elsewhere.
+
+**Tiling and fullscreen**
+
+- **Layouts hold together** through macOS fullscreen, minimizing, and plugging or unplugging a monitor, and they are made on the monitor the windows are on.
+- **⌥F is dependable.** It works on the window you aim at, can be undone for windows that can't fill the screen, and picking a window behind a fullscreen one ends fullscreen so that you can reach it.
+- **Declutter gives tidier results.** It respects the sizes windows accept, and lays out many large windows as a grid instead of narrow slivers.
+
+**Speed and settings**
+
+- **No more freeze at launch, and a stuck app no longer holds up the strip.** WindowQueue also does less in the background and uses less memory.
+- **Recording a shortcut doesn't run it**, Settings says which two actions share one, and changing the super key keeps your own shortcuts.
+- **One setting WindowQueue can't read no longer resets the others beside it.**
+- **Safer updates.** An update waits for WindowQueue to quit, checks that the new version runs on your macOS and keeps the old copy if the new one can't be put in place.
+- **VoiceOver reads and presses the strip's icons, tiles and menus**, and Reduce Motion is respected.
+- Many smaller fixes to groups, outlines, name popups, screenshots, recordings and the tour.
+
 ## 1.6.3 (2026-12-10)
 
 - **Faster workspace switching.** super+1…9 now uses macOS's own “Switch to Desktop N” shortcut, the one ⌃1…⌃9 triggers, so the slide starts as soon as you press the keys: about 0.2 s sooner than before. It works even if that shortcut is off in System Settings. Workspaces past 9 still get there the old way.
