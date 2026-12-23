@@ -4,7 +4,8 @@ import Combine
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = PreferencesStore()
-    private let model = WindowQueueModel()
+    private let commandStore = CustomCommandStore()
+    let model = WindowQueueModel()
     private let permissions = Permissions()
     private let hotkeys = HotkeyManager()
     private let modifierTaps = ModifierTapMonitor()
@@ -19,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Aiming was opened with the mouse, so it offers its actions as tiles to click.
     private var aimStartedWithPointer = false
     /// Watches for a click anywhere outside WindowQueue's own panels while aiming.
-    private var aimClickMonitor: Any?
+    var aimClickMonitor: Any?
     /// Shows the mode once it is clear the tap was not the first half of a double tap.
     private var aimingReveal: DispatchWorkItem?
     private var dimOverlay: DimOverlay?
@@ -54,9 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updateItem = NSMenuItem(title: "", action: #selector(showUpdate), keyEquivalent: "")
     /// Accessibility is granted, so the shortcuts can do what they promise.
     private var accessGranted = false
+    private var edgeGuard: ScreenEdgeGuard?
     private let grantAccessItem = NSMenuItem(title: "Grant Accessibility Access…",
                                              action: #selector(grantAccessibility), keyEquivalent: "")
-    private var scrollFocusWork: DispatchWorkItem?
+    var scrollFocusWork: DispatchWorkItem?
+    /// The desktop each display had on show when the workspace last changed.
+    private var shownDesktops = SpacesBridge.shared.shownSpaceByDisplay
     private var statusItem: NSStatusItem?
     private var cancellables = Set<AnyCancellable>()
 
@@ -70,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DockReservation.shared = dockReservation
         dockReservation.start()
         restoreDockOnSignals()
+        // A run that was killed on the way may have left the Dock holding a window.
+        DockCarry.shared.release()
         Diagnostics.note("launch: trusted=\(AXIsProcessTrusted()) windowIDs=\(AXPrivate.supportsWindowNumbers) spaces=\(SpacesBridge.shared.isAvailable)")
         setUpStatusItem()
 
@@ -85,6 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onHandoff = { [weak self] old, new in
             guard let self else { return }
             self.resizeTracker.renamed(old, to: new)
+            WindowMarks.shared.renamed(old, to: new)
+            PreferredSizes.shared.renamed(old, to: new)
+            self.quickMarks.renamed(old, to: new)
             if let frame = self.framesBeforeMaximize.removeValue(forKey: old) { self.framesBeforeMaximize[new] = frame }
             for (group, order) in self.tiledOrders where order.contains(old) {
                 self.tiledOrders[group] = order.map { $0 == old ? new : $0 }
@@ -109,25 +118,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] prefs in
                 guard let self else { return }
                 if prefs.checkForUpdates { self.updates.start() } else { self.updates.stop() }
-                self.model.scope = prefs.effectiveScope
-                self.model.monitorScopeByWorkspace = prefs.monitorScopeByWorkspace
-                self.model.queuePerMonitor = prefs.multiMonitorMode
-                self.model.autoSortByWorkspace = prefs.autoSortByWorkspace
+                if self.model.scope != prefs.effectiveScope { self.model.scope = prefs.effectiveScope }
+                if self.model.monitorScopeByWorkspace != prefs.monitorScopeByWorkspace { self.model.monitorScopeByWorkspace = prefs.monitorScopeByWorkspace }
+                if self.model.queuePerMonitor != prefs.multiMonitorMode { self.model.queuePerMonitor = prefs.multiMonitorMode }
+                if self.model.autoSortByWorkspace != prefs.autoSortByWorkspace { self.model.autoSortByWorkspace = prefs.autoSortByWorkspace }
                 self.model.wrapsAround = prefs.cycleWrapsAround
                 self.modifierTaps.modifiers = prefs.superModifier.eventFlags
                 self.syncHotkeys(prefs)
                 WindowTiler.respectsSizeLimits = prefs.respectWindowSizeLimits
                 WindowTiler.showsPlaceholders = prefs.tilePlaceholders
-                LoginItem.apply(enabled: prefs.launchAtLogin)
                 // `@Published` fires before the new value lands; read it on the next turn.
                 DispatchQueue.main.async { self.dockReservation.update() }
             }
             .store(in: &cancellables)
 
+        // On its own, not with every setting: reading the login item asks another process.
+        store.$prefs
+            .map(\.launchAtLogin)
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { LoginItem.apply(enabled: $0) }
+            .store(in: &cancellables)
+
+        commandStore.reload()
+        commandStore.startWatching()
+        commandStore.$commands
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.syncHotkeys() }
+            .store(in: &cancellables)
+        commandStore.$loadError
+            .compactMap { $0 }
+            .sink { error in Diagnostics.note("commands file not read: \(error)") }
+            .store(in: &cancellables)
+
         let dimOverlay = DimOverlay(store: store)
         self.dimOverlay = dimOverlay
         search = SearchController(model: model, store: store, dim: dimOverlay) { [weak self] window in
-            self?.model.select(id: window.id, announce: false)
+            self?.model.selectWithinReach(id: window.id, announce: false)
             self?.focus(window)
         }
 
@@ -144,11 +171,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] id in
+                self?.selectionChangedAt = Date()
                 self?.raiseLayoutOnceFocused(id)
                 if let id { self?.quickMarks.noteFocus(id) }
             }
             .store(in: &cancellables)
-        model.onFocusFollowed = { [weak self] id in self?.raiseLayoutOnceFocused(id) }
+        model.onFocusFollowed = { [weak self] id in self?.focusFollowed(to: id) }
         // A selected window closed some other way (its app's ⌘W, its close button): the window the
         // selection passed to comes up, as with WindowQueue's own close. Only when the user was in
         // the closed window's app; one closing in the background must not take the keyboard.
@@ -157,6 +185,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.bringUpSuccessor(successor, of: closed)
         }
         setUpTilePlaceholders()
+        ScreenCapture.shared.onEnded = { [weak self] url, reason in
+            let name = url?.deletingPathExtension().lastPathComponent
+            self?.toast?.showCentred(title: "Recording ended", subtitle: name.map { "\($0): \(reason)" } ?? reason)
+        }
         model.onWindowsArrived = { [weak self] windows in
             DispatchQueue.main.async { self?.placeLaunched(windows) }
         }
@@ -166,7 +198,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in
                 self?.releaseTiledWindowsThatLeft()
                 self?.retileIfOrderChanged()
+                self?.keepAimCurrent()
             }
+            .store(in: &cancellables)
+
+        // With the queue kept to the workspace in view, going to another moves the aim, or ends it.
+        model.$currentSpaceID
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.keepAimCurrent() }
+            .store(in: &cancellables)
+
+        // Whatever ended the aim in the queue ends the mode, which has the keyboard.
+        model.$aimingID
+            .removeDuplicates()
+            .filter { $0 == nil }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.keepAimCurrent()
+                self?.enumerator?.aimingEnded()
+            }
+            .store(in: &cancellables)
+
+        // A layout out of sight behind a fullscreen window waited with fitting a changed display.
+        model.$maximizedID
+            .removeDuplicates()
+            .filter { $0 == nil }
+            .delay(for: .seconds(0.5), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.relayoutOutdated() }
             .store(in: &cancellables)
 
         let strip = StripController(
@@ -201,7 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             onClose: { [weak self] window in self?.close(window) },
-            onScroll: { [weak self] steps in self?.scrolled(by: steps) }
+            onScroll: { [weak self] steps, monitor in self?.scrolled(by: steps, onStripOf: monitor) }
         )
         strip.onHiddenStackHold = { [weak self] hidden in
             guard let self else { return }
@@ -210,7 +269,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let combo = self.store.prefs.combo(for: .toggleMaximize).displayString
-            toast.show(title: "+\(hidden.count) window\(hidden.count == 1 ? "" : "s") hidden",
+            // The fullscreen window is the one in front.
+            let count = hidden.count - 1
+            toast.show(title: "+\(count) window\(count == 1 ? "" : "s") hidden",
                        subtitle: "\(combo) restores the maximized window and brings them back",
                        beside: first.id, pinned: true)
         }
@@ -235,7 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return strip?.rowFramesOnEveryStrip(for: id) ?? []
         }
         groupPanel.stripFrameProvider = { [weak strip] in strip?.contentFrame() }
-        groupPanel.entryFrameProvider = { [weak strip] id in strip?.rowFrame(for: id) }
+        groupPanel.entryFrameProvider = { [weak strip] id in strip?.groupEntryFrame(for: id) }
         actionPanel.stripFrameProvider = { [weak strip] in strip?.contentFrame() }
         actionPanel.onPick = { [weak self] action in self?.pick(action) }
         groupPanel.onHover = { [weak self] window in
@@ -257,14 +318,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.$groups
             .receive(on: RunLoop.main)
-            .sink { groups in WindowMarks.shared.syncGroups(groups) }
+            .sink { [weak self] groups in WindowMarks.shared.syncGroups(groups, away: self?.model.awayGroupIDs ?? []) }
             .store(in: &cancellables)
         model.$windows
             .receive(on: RunLoop.main)
-            .sink { windows in
-                let live = Set(windows.map(\.id))
-                WindowMarks.shared.prune(keeping: live)
-                PreferredSizes.shared.prune(keeping: live)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                // The queue as it is now, not as it was when this was sent.
+                let live = Set(self.model.windows.map(\.id))
+                // One out of the queue but not closed (its app hidden, say) keeps what it was given.
+                let known = live.union(SpacesBridge.existing(self.model.absentIDs))
+                WindowMarks.shared.prune(keeping: known)
+                PreferredSizes.shared.prune(keeping: known)
+                WindowTiler.prune(keeping: known)
+                self.quickMarks.refresh(from: self.model.windows, known: known)
+                self.edgeGuard?.prune(keeping: known)
+                self.framesBeforeMaximize = self.framesBeforeMaximize.filter { known.contains($0.key) }
             }
             .store(in: &cancellables)
         groupPanel.onBack = { [weak self] in
@@ -278,7 +347,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         groupPanel.onPick = { [weak self] window in
-            self?.model.select(id: window.id, announce: false)
+            // As on the main strip, a click picks a window outright and settles an aim in progress.
+            self?.endAiming(commit: false)
+            // One behind a fullscreen window ends that, as on the main strip.
+            self?.model.selectWithinReach(id: window.id, announce: false)
             self?.focus(window, warpCursor: false)
         }
         // Dragging a window along the group's strip reorders the group, and a tiled group is laid
@@ -296,8 +368,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // The workspace badge stands for the workspace itself: clicking it opens aiming mode, which
         // is the keyboard-free way into everything the mode can do.
-        strip.onBadgeTap = { [weak self] in
+        strip.onBadgeTap = { [weak self] monitor in
             guard let self, self.model.aimingID == nil else { return }
+            switch self.model.visit(stripOn: monitor) {
+            case .stay: break
+            case .nothing: return
+            case .go(let monitor): self.enumerator?.goTo(monitor: monitor, for: .aim)
+            }
             self.beginAiming(fromPointer: true)
         }
         // Hovering a group names it; opening it is a click, so the pointer can cross the strip
@@ -309,47 +386,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let count = hovered.group.ids.count
-            toast.show(title: "Group \(hovered.group.id) — \(count) windows",
+            toast.show(title: "Group \(hovered.group.id), \(count) windows",
                        subtitle: "Click to open it in a strip of its own",
                        beside: hovered.row.id, pinned: true)
         }
         // A strip peeking out in invisible mode carries its open group's strip along.
         strip.onPeekChanged = { [weak self] in self?.syncGroupPanel() }
-        model.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.syncGroupPanel() }
-            .store(in: &cancellables)
+        // The group's strip goes by the queue, by the settings (the strip's side, the size of the
+        // icons) and by where the strip is, so it follows the strip.
+        strip.onSynced = { [weak self] in self?.syncGroupPanel() }
 
         modifierTaps.modifiers = store.prefs.superModifier.eventFlags
+        KeyboardGrabber.onSwallow = { [weak self] in self?.modifierTaps.cancel(keyAt: $0) }
         modifierTaps.onTap = { [weak self] in
             // The tour watches its own window for the tap.
-            guard self?.tourHasKeyboard == false else { return }
-            guard let self else { return }
+            guard let self, !self.tourHasKeyboard, !ShortcutRecording.shared.isActive else { return }
             self.toggleAiming(at: self.modifierTaps.lastTapAt)
         }
 
         // Hover focus never moves the pointer: the pointer is already where the user wants it.
         let hoverFocus = FocusFollowsMouse(model: model, store: store) { [weak self] window in
             guard let self else { return }
+            // A focus waiting for the wheel to rest, or still being checked up on, would take the
+            // keyboard back. One on its way to this very window needs no help.
+            self.cancelScrollFocus()
+            guard WindowFocuser.pendingTargetID != window.id else { return }
+            if FocusFollowsMouse.callsOff(pending: WindowFocuser.pendingTargetID, hovering: window.id) {
+                WindowFocuser.cancel()
+            }
             let siblings = self.model.windows.count { $0.pid == window.pid }
             self.raiseLayoutOnceFocused(window.id)
+            let frontBefore = RunningApps.frontmostPID
             guard !self.store.prefs.focusFollowsMouseRaises,
                   WindowFocuser.focusWithoutRaising(window)
             else {
                 WindowFocuser.focus(window, siblingCount: siblings)
+                self.followToMonitor(of: window, for: .focus(window.id))
                 return
             }
+            self.followToMonitor(of: window, for: .hover)
             // Some applications keep the keyboard on whichever of their windows had it, however
             // they are asked — Ghostty does. Typing where the pointer is matters more than leaving
             // the stacking order alone, so an attempt that did not land is followed by a real raise.
+            let requests = WindowFocuser.requestCount
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self, self.store.prefs.focusFollowsMouse,
-                      WindowFocuser.isFocused(window) == false,
-                      // Only if the pointer is still there: the user may have moved on since.
-                      FocusFollowsMouse.windowUnderPointer(isKnown: { id in self.model.windows.contains { $0.id == id } }) == window.id
-                else { return }
-                Diagnostics.note("hover focus did not land on \(window.id); raising it")
-                WindowFocuser.focus(window, siblingCount: siblings)
+                guard let self else { return }
+                let isInFront = WindowFocuser.requestCount == requests && [window.pid, frontBefore].contains(RunningApps.frontmostPID)
+                let next = FocusFollowsMouse.afterHover(
+                    isNewerRequest: WindowFocuser.requestCount != requests,
+                    canRaise: self.store.prefs.focusFollowsMouse && self.hoverFocus?.isSuspended() != true,
+                    isAppInFront: isInFront, isStillSelected: self.model.selectedID == window.id,
+                    hasLanded: { WindowFocuser.isFocused(window) },
+                    isStillMeant: {
+                        FocusFollowsMouse.windowUnderPointer(isKnown: { id in self.model.windows.contains { $0.id == id } }) == window.id
+                            && !FocusFollowsMouse.launcherHasKeyboard()
+                    })
+                switch next {
+                case .leave: break
+                case .followFront: self.enumerator?.followFront()
+                case .raise:
+                    Diagnostics.note("hover focus did not land on \(window.id); raising it")
+                    WindowFocuser.focus(window, siblingCount: siblings)
+                    self.followToMonitor(of: window, for: .focus(window.id))
+                }
             }
         }
         hoverFocus.isSuspended = { [weak self] in
@@ -357,34 +456,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Nor while a jump to another desktop is under way: whatever slides under the pointer
             // on the way is not where the user is going, and focusing it would turn the jump back.
             return self.model.aimingID != nil || self.search?.isOpen == true || self.tourHasKeyboard
-                || OwnWindows.justPresented
+                || OwnWindows.justPresented || NSApp.modalWindow != nil
                 || SpaceSwitcher.destination != nil || WindowDragMover.isCarrying
         }
         hoverFocus.start()
         self.hoverFocus = hoverFocus
 
-        aimingKeys.onKey = { [weak self] press in self?.handleAimingPress(press) }
+        aimingKeys.onKey = { [weak self] press in
+            // One still on its way when the mode ended was meant for the mode.
+            guard let self, self.aimingKeys.isActive else { return }
+            self.handleAimingPress(press)
+        }
         aimingKeys.claimsKey = { [weak self] keyCode, flags in
             guard let self else { return false }
-            return AimingKeyCapture.shortcut(keyCode: keyCode, flags: flags, prefs: self.store.prefs) != nil
+            return AimingKeyCapture.claimed(keyCode: keyCode, flags: flags, prefs: self.store.prefs,
+                                            commands: self.commandStore.commands) != nil
         }
-        aimingKeys.onShortcut = { [weak self] keyCode, flags in
-            guard let self else { return }
-            let prefs = self.store.prefs
-            // The mode has the keyboard to itself, so a shortcut works with or without its super
-            // key: `G` groups the aimed windows just as `⌥G` does.
-            let bare = flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift]).isEmpty
-            // A key the user bound for aiming mode alone comes first: it is the more specific
-            // answer, and it is the one they set deliberately.
-            let action = (bare ? prefs.aimBindings["\(keyCode)"] : nil)
-                ?? HotkeyAction.allCases.first { prefs.combo(for: $0).matches(keyCode: keyCode, flags: flags) }
-                ?? (bare ? HotkeyAction.allCases.first { action in
-                    let combo = prefs.combo(for: action)
-                    return combo.keyCode == UInt32(keyCode) && combo.modifiers == prefs.superModifier.carbonMask
-                } : nil)
-            guard let action else { return }
-            self.perform(action)
+        aimingKeys.onShortcut = { [weak self] keyCode, flags, repeated in
+            guard let self, self.aimingKeys.isActive else { return }
+            let target = HotkeyManager.target(forAimingKey: keyCode, flags: flags, prefs: self.store.prefs,
+                                              commands: self.commandStore.commands)
+            guard !repeated || AimingKeyCapture.actsOnRepeat(target) else { return }
+            switch target {
+            case .action(let action): self.perform(action)
+            case .command(let command): self.run(command)
+            case nil: break
+            }
         }
+        tilingMenu.obstacleProvider = { [weak self] in self?.actionPanel.frame }
         tilingMenu.anchorProvider = { [weak self, weak strip] ids in
             guard let first = ids.first, let last = ids.last else { return nil }
             // Aimed inside a group, the windows are shown in the group's own strip; the menu belongs
@@ -401,9 +500,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tilingMenu.onPick = { [weak self] in self?.tileAimedWindows() }
 
         hotkeys.onAction = { [weak self] action in self?.perform(action) }
+        hotkeys.onCommand = { [weak self] command in self?.run(command) }
         // While a grab reads keys as hot keys it needs every combo, WindowQueue's own included, as
         // its tap takes them; its shortcuts reach it from there.
         SecureInputKeyRouter.shared.onActiveChange = { [weak self] _ in self?.syncHotkeys() }
+        ShortcutRecording.shared.$isActive
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main) // `@Published` fires before the value is in place
+            .sink { [weak self] _ in self?.syncHotkeys() }
+            .store(in: &cancellables)
         debugCommands = DebugCommands { [weak self] words in self?.runDebugCommand(words) }
         debugCommands?.start()
         // Until Accessibility is granted the shortcuts would swallow their keys and do nothing.
@@ -456,28 +562,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let enumerator = WindowEnumerator(model: self.model)
             let edgeGuard = ScreenEdgeGuard(store: self.store)
-            enumerator.onWindowResized = { element in edgeGuard.windowResized(element) }
-            enumerator.onWindowSettled = { element in edgeGuard.windowSettled(element) }
+            self.edgeGuard = edgeGuard
+            enumerator.onWindowResized = { element, id in edgeGuard.windowResized(element, id: id) }
+            enumerator.onWindowSettled = { element, id in edgeGuard.windowSettled(element, id: id) }
             // Focus changes arrive as "settled" too, and focusing a window is not moving it.
-            enumerator.onWindowFrameChanged = { [weak self] element in
-                self?.windowFrameChanged(element)
+            enumerator.onWindowFrameChanged = { [weak self] id in
+                self?.windowBorders.noteActivity()
+                self?.windowFrameChanged(id)
             }
             // A drag's last frame changes can be reported after the button is already up.
-            self.mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
-                self?.lastMouseUp = Date()
+            self.mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+                let isDown = event.type == .leftMouseDown
+                WindowTiler.noteMouse(isDown: isDown, at: CGEvent(source: nil)?.location ?? .zero)
+                if !isDown { self?.lastMouseUp = Date() } else { self?.clickedElsewhere() }
             }
-            enumerator.onActiveSpaceChanged = { [weak self] in self?.keepHeldWorkspace() }
+            // The one above sees no clicks on our own strip and panels.
+            self.ownMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { event in
+                WindowTiler.noteMouse(isDown: event.type == .leftMouseDown, at: nil)
+                return event
+            }
+            enumerator.onFollowPutOff = { [weak self] in self?.isFollowDue = true }
+            enumerator.onWindowNotice = { [weak self] in self?.windowBorders.noteActivity() }
+            enumerator.onActiveSpaceChanged = { [weak self] in
+                // Going to another monitor changes the workspace in use, but slides nothing.
+                let shown = SpacesBridge.shared.shownSpaceByDisplay
+                if let self, shown != self.shownDesktops {
+                    self.shownDesktops = shown
+                    SpaceSwitcher.noteTravel()
+                }
+                self?.keepHeldWorkspace()
+                self?.relayoutOutdated()
+            }
+            enumerator.hasMovedOn = { [weak self] id in self?.hasMovedOn(from: id) ?? false }
             enumerator.onWindowCreated = { [weak self] element, id, pid in
                 self?.launchedWindowCreated(element, id: id, pid: pid)
             }
-            enumerator.awaitsNewWindow = { [weak self] in self?.launchTarget != nil }
+            enumerator.awaitsNewWindow = { [weak self] in
+                self?.pendingLaunches.isAwaiting(at: Date()) ?? false
+            }
             self.enumerator = enumerator
+            self.watchAccess()
+            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+                .sink { [weak self] _ in self?.displaysChanged() }
+                .store(in: &self.cancellables)
+            WindowFocuser.onGivenUp = { [weak self, weak enumerator] in
+                // The wheel has picked a window that is about to get the focus.
+                guard self?.scrollFocusWork == nil else { return }
+                enumerator?.followFront()
+            }
             enumerator.start()
             strip.start()
         }
     }
 
+    /// A click in another app says where the user wants to be. A focus still being checked up on would
+    /// take it away again. The window clicked may have had its app's focus all along, and gives no
+    /// notice then, so it is asked for.
+    func clickedElsewhere() {
+        picks += 1
+        // Whatever is clicked may lead to another desktop, a Dock icon for one.
+        holdSpace = nil
+        enumerator?.endMonitorHold()
+        let wasScrolling = cancelScrollFocus()
+        guard wasScrolling || WindowFocuser.pendingTargetID != nil, !WindowDragMover.isCarrying else { return }
+        WindowFocuser.cancel()
+        followFrontSoon()
+    }
+
+    /// A recording still running is finished first, or its file cannot be played.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard ScreenCapture.shared.isUnfinished else { return .terminateNow }
+        finishRecording { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
+    /// Ends the recording running, if any, then calls `then`: when the file is finished, or after 3 s.
+    private func finishRecording(then: @escaping () -> Void) {
+        let capture = ScreenCapture.shared
+        guard capture.isUnfinished else { return then() }
+        if capture.isRecording { capture.stopRecording() }
+        Settling.wait(upTo: 3, until: { !capture.isUnfinished }, then: then)
+    }
+
+    /// Without Accessibility the shortcuts could only swallow keys and do nothing, ⌘Tab included,
+    /// so they are let go of while access is switched off and taken up again with it.
+    private func watchAccess() {
+        permissions.watch { [weak self] granted in
+            guard let self else { return }
+            Diagnostics.note("accessibility \(granted ? "given back" : "taken away")")
+            if !granted { self.endAiming(commit: false) }
+            self.accessGranted = granted
+            self.grantAccessItem.isHidden = granted
+            self.syncHotkeys()
+            if granted {
+                self.modifierTaps.start()
+                self.enumerator?.refresh()
+            } else {
+                self.modifierTaps.stop()
+            }
+        }
+    }
+
+    /// What is saved a while after it changes is saved now.
+    private func saveBeforeQuitting() {
+        orderStore.flush()
+        quickMarks.flush()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        saveBeforeQuitting()
+        DockCarry.shared.release()
         dockReservation.restore()
         SystemCommandTab.setTakenOver(false)
     }
@@ -489,9 +683,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
             source.setEventHandler { [weak self] in
-                self?.dockReservation.restore()
-                SystemCommandTab.setTakenOver(false)
-                exit(0)
+                guard let self else { exit(0) }
+                self.saveBeforeQuitting()
+                DockCarry.shared.release()
+                self.finishRecording {
+                    // Last of all: the reservation is kept up for as long as the app runs.
+                    self.dockReservation.restore()
+                    SystemCommandTab.setTakenOver(false)
+                    exit(0)
+                }
             }
             source.resume()
             terminationSources.append(source)
@@ -512,6 +712,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.aimingID != nil {
             // A second tap right on the heels of the first is a double tap, which can be bound to
             // an action of its own; later on it is the plain confirm, and a switch is one key twice.
+            if store.prefs.superDoubleTapAction != nil, time.timeIntervalSince(aimingOpenedAt) < 1 {
+                Diagnostics.note("aiming: tapped again after \(Int(time.timeIntervalSince(aimingOpenedAt) * 1000)) ms")
+            }
             if let action = store.prefs.superDoubleTapAction,
                time.timeIntervalSince(aimingOpenedAt) < Self.doubleTapInterval {
                 endAiming(commit: false)
@@ -536,7 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A click anywhere that is not WindowQueue's own — the strip, a group's strip, the popups —
     /// leaves aiming mode. A global monitor sees exactly those clicks: the ones that land in our own
     /// panels are delivered to this app and never reach it, which is the distinction wanted here.
-    private func watchForClicksOutside() {
+    func watchForClicksOutside() {
         guard aimClickMonitor == nil else { return }
         aimClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -554,16 +757,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// How long after opening aiming mode a second tap of the super key still counts as a double tap.
     private static let doubleTapInterval: TimeInterval = 0.4
 
-    private func beginAiming(fromPointer: Bool = false, at time: Date = Date()) {
+    /// Aiming began while a focus was waiting for the wheel to rest.
+    private var aimingCutScroll = false
+
+    /// The mode is on screen, with its dimming, outlines and watch on clicks. A menu or a prompt can have
+    /// the keyboard meanwhile, and the last window can go under it.
+    var isAimingUp = false
+
+    func beginAiming(fromPointer: Bool = false, at time: Date = Date()) {
+        aimingCutScroll = cancelScrollFocus()
+        endKeyPrompt()
         aimingOpenedAt = time
         aimStartedWithPointer = fromPointer
         guard !model.visibleWindows.isEmpty else {
             Diagnostics.note("aiming: nothing to aim at")
             return
         }
-        let aimed = model.beginAiming()
-        Diagnostics.note("aiming: begin at \(aimed.map { "\($0.appName) \($0.id)" } ?? "nil")")
+        // Taking the keyboard with nothing to aim at would only swallow what is typed.
+        guard let aimed = model.beginAiming() else {
+            Diagnostics.note("aiming: nothing within reach")
+            return
+        }
+        shownAim = model.aimedWindows.map(\.id)
+        Diagnostics.note("aiming: begin at \(aimed.appName) \(aimed.id)")
         aimingKeys.begin()
+        // Without the keyboard there is no mode, and it has ended already.
+        guard aimingKeys.isActive else { return }
+        isAimingUp = true
         watchForClicksOutside()
 
         // With a double tap bound to something, the first tap may only be the start of it: hold the
@@ -593,8 +813,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapInterval, execute: work)
     }
 
-    private func endAiming(commit: Bool) {
-        guard model.aimingID != nil else { return }
+    func endAiming(commit: Bool) {
+        // With the last window gone there is nothing aimed at, but the mode still has the keyboard.
+        guard model.aimingID != nil || aimingKeys.isActive || isAimingUp else { return }
+        isAimingUp = false
         let aimed = model.aimedWindow
         model.endAiming()
         tilingMenu.hide()
@@ -607,7 +829,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dimOverlay?.hide()
         toast?.endHold()
 
-        guard commit, let aimed else { return }
+        guard commit, let aimed else {
+            // The window scrolled to never got the keyboard.
+            if aimingCutScroll || isFollowDue { followFrontSoon() }
+            isFollowDue = false
+            return
+        }
+        isFollowDue = false
         model.select(id: aimed.id, announce: false)
         focus(aimed)
     }
@@ -809,6 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             aimingReveal = nil
             dimOverlay?.show()
         }
+        shownAim = model.aimedWindows.map(\.id)
         syncGroupPanel()
         syncActionPanel()
         syncAimHighlight()
@@ -828,10 +1057,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Windows can close or open while aiming; the outlines, the popup and the layout menu follow
+    /// the aim to where it went, and the mode ends when no window is left to aim at.
+    func keepAimCurrent() {
+        guard aimingKeys.isActive || isAimingUp else { return shownAim = [] }
+        guard model.aimingID != nil else { return endAiming(commit: false) }
+        // A menu or a prompt has the keyboard, and shows the aim again when it closes.
+        guard aimingKeys.isActive else { return shownAim = [] }
+        let aim = model.aimedWindows.map(\.id)
+        defer { shownAim = aim }
+        // Not while the mode is still held back for a second tap: it goes up as it is by then.
+        guard !shownAim.isEmpty, shownAim != aim, aimingReveal == nil else { return }
+        aimChanged()
+    }
+
+    /// The windows the outlines and the popup are for.
+    private var shownAim: [CGWindowID] = []
+
     private func tileAimedWindows() {
-        let windows = model.aimedWindows
-        guard let layout = tilingMenu.selectedLayout, windows.count >= 2 else { return }
+        let picked = model.aimedWindows
+        guard let layout = tilingMenu.selectedLayout, picked.count >= 2 else { return }
+        layoutRequest += 1
+        let request = layoutRequest
         endAiming(commit: false)
+
+        // One in macOS fullscreen has a desktop to itself, which it cannot leave and no other can join.
+        let desktops = Set(SpacesBridge.shared.userSpaceIDs)
+        let windows = picked.filter { BridgedWindowMove.canLeave($0.spaceID, desktops: desktops) }
+        if windows.count < picked.count {
+            let stranded = picked.count - windows.count
+            toast?.showCentred(title: windows.count < 2 ? "Nothing to tile" : "Tiled \(windows.count) windows",
+                               subtitle: "\(stranded) would not leave its workspace")
+        }
+        guard windows.count >= 2 else { return }
 
         // By default the layout goes where the first aimed window is, and the rest are carried
         // over to it. Optionally a layout wants a screen to itself: it fills the workspace, so
@@ -863,12 +1121,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        guard let last = windows.last, let target else {
+        guard let target else {
             finishTiling(windows, layout: layout)
             return
         }
         if !windows.contains(where: { $0.spaceID != target }), SpacesBridge.shared.isShowing(target) {
-            finishTiling(windows, layout: layout)
+            finishTiling(windows, layout: layout, on: target)
             return
         }
 
@@ -884,29 +1142,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard stragglers.isEmpty || WindowDragMover.isCarrying else {
             let destination = target
             Diagnostics.note("tiling: carrying \(stragglers.count) window(s) to space \(destination) by hand")
-            WindowDragMover.carry(stragglers, to: destination) { [weak self] carried in
+            WindowDragMover.carry(stragglers, to: destination, place: { [weak self] in self?.place($0, on: $1) }) { [weak self] carried in
                 guard let self else { return }
                 self.model.relocate(carried.map(\.id), toSpace: destination)
-                self.gatherAndTile(windows, last: last, on: destination, layout: layout)
+                self.releaseTiledWindowsThatLeft()
+                guard self.layoutRequest == request, !WindowDragMover.isCalledOff else { return }
+                self.gatherAndTile(windows, on: destination, layout: layout)
             }
             return
         }
-        gatherAndTile(windows, last: last, on: target, layout: layout)
+        gatherAndTile(windows, on: target, layout: layout)
     }
 
     /// Goes to the layout's workspace, waits for the windows to be reachable there, and lays out
     /// the ones that made it.
-    private func gatherAndTile(_ windows: [ManagedWindow], last: ManagedWindow, on target: UInt64,
-                               layout: TileLayout) {
+    private func gatherAndTile(_ windows: [ManagedWindow], on target: UInt64, layout: TileLayout) {
+        let origin = SpacesBridge.shared.currentSpaceID
         // Go there, then give the windows time to show up in their apps' window lists: one that
         // arrived from, or still sits on, a workspace out of view has no accessibility element yet.
-        // Focusing the last window takes us there when it is there itself — as the model now has
-        // it, since the move may just have carried it; otherwise the carrier does, which the Dock
-        // follows as it follows any activation.
-        let lastNow = model.windows.first { $0.id == last.id } ?? last
-        if lastNow.spaceID == target || SpacesBridge.shared.isShowing(target) {
-            focus(lastNow, warpCursor: false)
-        } else {
+        // Focusing the last window that is there takes us along, as the model now has it, since the
+        // move may just have carried it. One that stayed behind would take us to its own workspace.
+        // With none there the carrier does it, which the Dock follows as it follows any activation.
+        if let lead = model.last(of: windows.map(\.id), onSpace: target) {
+            focus(lead, warpCursor: false)
+        } else if !SpacesBridge.shared.isShowing(target) {
             // The Dock's own desktop shortcut is the quicker way there; the carrier covers the rest.
             let index = model.workspaceNumber(ofSpace: target)
             let quick = store.prefs.spaceSwitchMethod == .privateAPI
@@ -917,41 +1176,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let wanted = windows
         let destination = target
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+        let layoutRequest = self.layoutRequest, spaceRequest = self.spaceRequest
+        // Over as soon as they are all there and can be reached, which is at once when they already
+        // were; one that will not come takes the full wait.
+        let unreachable = wanted.filter { $0.element == nil }
+        let isGathered = {
+            guard SpacesBridge.shared.isShowing(destination) else { return false }
+            let spaces = SpacesBridge.shared.spaces(forWindows: wanted.map(\.id))
+            return wanted.allSatisfy { spaces[$0.id] == destination }
+                && unreachable.allSatisfy { WindowSpaceMover.element(for: $0) != nil }
+        }
+        Settling.wait(upTo: 0.9, until: isGathered) { [weak self] in
             guard let self else { return }
+            // Getting there may have failed, and then the layout is made where the windows are; having
+            // been there and left again is the user's doing.
+            let arrived = SpacesBridge.shared.isShowing(destination)
+            let isWanted = { [weak self] in
+                guard let self, self.layoutRequest == layoutRequest,
+                      self.spaceRequest == spaceRequest || self.requestedSpace == destination else { return false }
+                let bridge = SpacesBridge.shared
+                if bridge.isShowing(destination) { return true }
+                guard !arrived, let current = bridge.currentSpaceID else { return false }
+                // Neither still where it began nor on that monitor with its desktop yet to slide in:
+                // the user went somewhere else.
+                return current == origin || (origin.map(bridge.spacesSharingDisplay)?.contains(current) == false
+                                             && bridge.spacesSharingDisplay(with: destination).contains(current))
+            }
             // Whatever is still elsewhere is asked to come here the other way: with the workspace
             // now in view, activating a window's application brings that one window over (where
             // macOS is set up for that — the mover checks).
-            if SpacesBridge.shared.isShowing(destination) {
+            var away: [ManagedWindow] = []
+            if arrived {
                 let before = SpacesBridge.shared.spaces(forWindows: wanted.map(\.id))
-                for window in wanted where before[window.id] != destination {
-                    _ = self.spaceMover.pullToCurrentSpace(window)
-                }
+                away = wanted.filter { before[$0.id] != destination }
             }
-
-            let now = SpacesBridge.shared.spaces(forWindows: wanted.map(\.id))
-            // A window whose workspace cannot be read at all is taken at its word and tiled: it is
-            // on screen, which is what the layout needs of it.
-            var gathered = wanted.filter { now[$0.id] == nil || now[$0.id] == destination }
-            self.model.relocate(gathered.map(\.id), toSpace: destination)
-            if gathered.count < 2 {
-                // Nothing was gained by travelling; the layout happens where the windows are.
-                Diagnostics.note("tiling in place: only \(gathered.count) of \(wanted.count) reached \(destination)")
-                gathered = wanted
-            } else if gathered.count < wanted.count {
-                let stranded = wanted.count - gathered.count
-                Diagnostics.note("tiling without \(stranded) window(s) that would not move")
-                self.toast?.showCentred(title: "Tiled \(gathered.count) windows",
-                                        subtitle: "\(stranded) would not leave its workspace")
+            self.spaceMover.pullToCurrentSpace(away, while: isWanted) { [weak self] in
+                self?.tileGathered(wanted, on: destination, layout: layout)
             }
-            let ready = gathered.map { window -> ManagedWindow in
-                var copy = window
-                copy.element = WindowSpaceMover.element(for: window) ?? window.element
-                return copy
-            }
-            self.enumerator?.refresh()
-            self.finishTiling(ready, layout: layout)
         }
+    }
+
+    /// Counts the layouts asked for. One that has to gather its windows first takes a second or more,
+    /// and gives way to anything asked for meanwhile.
+    private var layoutRequest = 0
+
+    /// Lays out the windows that made it to `destination`, or all of them where they are.
+    private func tileGathered(_ wanted: [ManagedWindow], on destination: UInt64, layout: TileLayout) {
+        let now = SpacesBridge.shared.spaces(forWindows: wanted.map(\.id))
+        // A window whose workspace cannot be read at all is taken at its word and tiled: it is
+        // on screen, which is what the layout needs of it.
+        var gathered = wanted.filter { now[$0.id] == nil || now[$0.id] == destination }
+        self.model.relocate(gathered.map(\.id), toSpace: destination)
+        var tiledHere = true
+        if gathered.count < 2 {
+            // Nothing was gained by travelling; the layout happens where the windows are.
+            Diagnostics.note("tiling in place: only \(gathered.count) of \(wanted.count) reached \(destination)")
+            gathered = wanted
+            tiledHere = false
+        } else if gathered.count < wanted.count {
+            let stranded = wanted.count - gathered.count
+            Diagnostics.note("tiling without \(stranded) window(s) that would not move")
+            self.toast?.showCentred(title: "Tiled \(gathered.count) windows",
+                                    subtitle: "\(stranded) would not leave its workspace")
+        }
+        let ready = gathered.map { window -> ManagedWindow in
+            var copy = window
+            copy.element = WindowSpaceMover.element(for: window) ?? window.element
+            return copy
+        }
+        self.enumerator?.refresh()
+        self.finishTiling(ready, layout: layout, on: tiledHere ? destination : nil)
     }
 
     /// The best workspace on this monitor to put a layout on, and how many of its windows are there
@@ -993,7 +1287,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The order each group was last laid out in, to notice a reorder.
     private var tiledOrders: [Int: [CGWindowID]] = [:]
     private var mouseUpMonitor: Any?
+    private var ownMouseMonitor: Any?
     private var lastMouseUp = Date.distantPast
+    private let lateNudges = LateNudges { AnswerCheck.whenAnswering($0, every: 0.5, patience: LateNudges.patience, then: $1) }
     /// Tells a hand resize (the layout follows) from a move (the layout breaks).
     private lazy var resizeTracker: TiledResizeTracker = {
         let tracker = TiledResizeTracker()
@@ -1016,7 +1312,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var copy = window
                 if let element = window.element, AXPrivate.windowID(of: element) == window.id { return copy }
                 copy.element = AXPrivate.windowElement(pid: window.pid, id: window.id)
-                if let element = copy.element { found[window.id] = element }
+                if let element = copy.element {
+                    found[window.id] = element
+                } else if AnswerCheck.question(window.pid) == .cannotComplete {
+                    // Its app is only busy: what is known of the window will do until it answers.
+                    copy.element = window.element
+                }
                 return copy
             }
             DispatchQueue.main.async {
@@ -1029,13 +1330,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func finishTiling(_ windows: [ManagedWindow], layout: TileLayout) {
+    /// - Parameter space: the workspace the windows are on, whose monitor gets the layout. Nil lays
+    ///   them out on the monitor they are on.
+    private func finishTiling(_ windows: [ManagedWindow], layout: TileLayout, on space: UInt64? = nil) {
+        let request = layoutRequest
         withReachableElements(windows) { [weak self] ready in
-            self?.placeTiling(ready, layout: layout)
+            // Finding them can take a while, and another layout may have been asked for since.
+            guard self?.layoutRequest == request else { return }
+            self?.placeTiling(ready, layout: layout, on: space)
         }
     }
 
-    private func placeTiling(_ windows: [ManagedWindow], layout: TileLayout) {
+    /// A window laid out with others is no longer in fullscreen mode, which would keep the others folded
+    /// away behind it. Leaving the mode moves it back to its place in the queue.
+    /// - Returns: the windows, in queue order again.
+    func leavingFullscreen(_ windows: [ManagedWindow]) -> [ManagedWindow] {
+        guard let id = model.maximizedID, windows.contains(where: { $0.id == id }) else { return windows }
+        model.endFocus()
+        let order = Dictionary(uniqueKeysWithValues: model.windows.enumerated().map { ($1.id, $0) })
+        return windows.sorted { order[$0.id] ?? .max < order[$1.id] ?? .max }
+    }
+
+    private func placeTiling(_ windows: [ManagedWindow], layout: TileLayout, on space: UInt64?) {
         dropFocusFlash()
         // Only windows with an element can be placed; the layout is picked for the ones that can,
         // so a window that could not be reached does not leave a hole — and the user is told.
@@ -1051,9 +1367,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : TileLayout.options(for: windows.count).first { $0.kind == layout.kind }
                 ?? TileLayout.options(for: windows.count).first
         guard let layout else { return }
-        let area = tilingArea()
+        let inOrder = leavingFullscreen(windows)
+        // Not the monitor with the keyboard: that can be another one than the windows are on.
+        let screen = space.flatMap(SpacesBridge.shared.screen(ofSpace:))
+        let area = screen.map { tilingArea(on: $0) } ?? tilingArea(of: inOrder)
         let gaps = WindowTiler.Gaps(prefs: store.prefs)
-        let placed = WindowTiler.tile(windows, layout: layout, in: area, gaps: gaps)
+        let placed = WindowTiler.tile(inOrder, layout: layout, in: area, gaps: gaps)
         finishPlacing(placed, layout: layout)
     }
 
@@ -1068,7 +1387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Remembers that these windows are holding a layout, and from when their frames are their own
     /// again — the tiler keeps correcting them for a moment after it places them.
     private func noteTiled(_ windows: [ManagedWindow], layout: TileLayout) {
-        tilingSettledAt = Date().addingTimeInterval(2)
+        tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(2))
         // A window laid out in a group is no longer a maximized one: its place now comes from the
         // layout, and the size it had before it was ever maximized is no longer anything to go back
         // to — or, worse, to grow back into when the screen's room changes.
@@ -1080,6 +1399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let group = model.setTiled(windows.map(\.id), layout: layout.name) else { return }
         relayout(shorthanded.map(\.id).filter { $0 != group.id })
         tiledOrders[group.id] = group.ids
+        if displayRelayout == nil { outdatedLayouts.remove(group.id) }
         // Where the model has them now: the copies passed in can predate a move to this workspace.
         // A layout that could only be made across several workspaces has no home to leave, and is
         // not taken apart for being where it was made.
@@ -1095,13 +1415,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// A window of a layout sent to another workspace has left it: the ones still there close up
-    /// and take its room, and a single one left takes the whole screen.
+    /// and take its room, and a single one left takes the whole screen. A layout sent there whole
+    /// stays one.
     private func releaseTiledWindowsThatLeft() {
+        relayoutBackFromFullscreen()
         for group in model.tiledGroups {
             guard let home = tiledHomes[group.id] else { continue }
             let members = model.tiledWindowsInQueueOrder(group)
-            let leavers = Set(members.filter { $0.spaceID != nil && $0.spaceID != home }.map(\.id))
-            guard !leavers.isEmpty else { continue }
+            let leavers: Set<CGWindowID>
+            switch TiledDeparture.of(spaces: Dictionary(uniqueKeysWithValues: members.map { ($0.id, $0.spaceID) }),
+                                     home: home, isCarrying: WindowDragMover.isCarrying,
+                                     isWorkspace: { !self.isMacOSFullscreen($0) }) {
+            case .nothing:
+                continue
+            case .moved(let space):
+                // Another monitor has another shape, and the frames came along as they were.
+                Diagnostics.note("tiled group \(group.id): moved to another workspace as a whole")
+                tiledHomes[group.id] = space
+                // With one of them fullscreen the layout is out of sight, and making it would drag that
+                // one out.
+                guard !group.ids.contains(where: { $0 == model.maximizedID }) else { continue }
+                tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(2))
+                relayout([group.id])
+                continue
+            case .left(let gone):
+                leavers = gone
+            }
             let staying = members.filter { !leavers.contains($0.id) }
             Diagnostics.note("tiled group \(group.id): \(leavers.count) window(s) left for another workspace, "
                              + "\(staying.count) stay")
@@ -1114,12 +1453,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 tiledHomes[group.id] = nil
                 for window in staying {
                     resizeTracker.forget([window.id])
-                    tilingSettledAt = Date().addingTimeInterval(2)
+                    tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(2))
                     // Left alone by the others, not asked for: it grows in place without taking focus.
-                    maximize(window, bringUp: false)
+                    // Filling a minimized one would bring it out of the Dock.
+                    if !window.isMinimized { maximize(window, bringUp: false) }
                 }
             }
         }
+    }
+
+    /// The space macOS makes for a fullscreen window, rather than a workspace.
+    private func isMacOSFullscreen(_ space: UInt64) -> Bool {
+        !model.spaceOrder.isEmpty && !model.spaceOrder.contains(space)
+    }
+
+    /// Laying the group out would pull at a window in macOS fullscreen. It waits until that is back.
+    private func waitsForFullscreen(_ windows: [ManagedWindow], of group: Int) -> Bool {
+        guard windows.contains(where: { $0.spaceID.map(isMacOSFullscreen) ?? false }) else { return false }
+        outdatedLayouts.insert(group)
+        waitingForFullscreen.insert(group)
+        return true
+    }
+
+    /// The layouts not made again because of a window in macOS fullscreen.
+    private var waitingForFullscreen: Set<Int> = []
+
+    private func relayoutBackFromFullscreen() {
+        let back = waitingForFullscreen.filter { id in
+            guard let group = model.tiledGroups.first(where: { $0.id == id }) else { return true }
+            return !model.tiledWindowsInQueueOrder(group).contains { $0.spaceID.map(isMacOSFullscreen) ?? false }
+        }
+        guard !back.isEmpty else { return }
+        waitingForFullscreen.subtract(back)
+        relayoutOutdated()
     }
 
     /// Lays these groups out again for however many windows they have left.
@@ -1132,15 +1498,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for id in groupIDs {
                 guard let group = self.model.tiledGroups.first(where: { $0.id == id }) else { continue }
                 let windows = self.model.tiledWindowsInQueueOrder(group)
-                guard windows.count > 1,
+                guard windows.count > 1, !self.waitsForFullscreen(windows, of: id),
                       let layout = TileLayout.options(for: windows.count).first(where: { $0.name == group.layout })
                         ?? TileLayout.options(for: windows.count).first
                 else { continue }
                 let placed = WindowTiler.tile(windows, layout: layout, in: self.tilingArea(of: windows),
-                                              gaps: WindowTiler.Gaps(prefs: self.store.prefs))
+                                              gaps: WindowTiler.Gaps(prefs: self.store.prefs), restoresMinimized: false)
                 guard !placed.isEmpty else { continue }
-                self.tilingSettledAt = Date().addingTimeInterval(2)
+                self.tilingSettledAt = max(self.tilingSettledAt, Date().addingTimeInterval(2))
                 self.tiledOrders[group.id] = placed.map(\.id)
+                // One made while the displays are still changing is made again after that.
+                if self.displayRelayout == nil { self.outdatedLayouts.remove(group.id) }
                 // The frames they had are gone; without the new ones, the next notification about
                 // any of them would read as the user moving it and break the layout.
                 self.recordTiledFrames(placed)
@@ -1148,12 +1516,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A display came or went and macOS moved the windows, which is nobody taking a layout apart or
+    /// leaving fullscreen. Every layout is made again, and the fullscreen window filled, once things
+    /// have settled.
+    private func displaysChanged() {
+        let frames = NSScreen.screens.map(\.frame)
+        guard frames != knownScreens else { return }
+        knownScreens = frames
+        WindowSizeLimits.displaysChanged()
+        Diagnostics.note("displays changed; laying \(model.tiledGroups.count) tiled group(s) out again")
+        tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(3.5))
+        outdatedLayouts = Set(model.tiledGroups.map(\.id))
+        displayRelayout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.displayRelayout = nil
+            self?.refillFullscreen()
+            self?.relayoutOutdated()
+        }
+        displayRelayout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    /// The layouts made for displays that have changed since.
+    private var outdatedLayouts: Set<Int> = []
+
+    /// Makes those again that can be: one on a desktop out of view waits until that comes into view,
+    /// and one with a window in fullscreen is out of sight.
+    private func relayoutOutdated() {
+        // Not while macOS is still moving windows about.
+        guard !outdatedLayouts.isEmpty, displayRelayout == nil else { return }
+        outdatedLayouts.formIntersection(model.tiledGroups.map(\.id))
+        let ready = model.tiledGroups.filter { group in
+            if outdatedLayouts.contains(group.id), waitsForFullscreen(model.tiledWindowsInQueueOrder(group), of: group.id) { return false }
+            let spaces = Set(model.tiledWindowsInQueueOrder(group).compactMap(\.spaceID))
+            return outdatedLayouts.contains(group.id) && !group.ids.contains { $0 == model.maximizedID }
+                && (spaces.isEmpty || spaces.contains(where: SpacesBridge.shared.isShowing))
+        }.map(\.id)
+        guard !ready.isEmpty else { return }
+        tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(1.5))
+        relayout(ready)
+    }
+
+    private var knownScreens = NSScreen.screens.map(\.frame)
+    private var displayRelayout: DispatchWorkItem?
+
     /// A window was resized or moved: `TiledResizeTracker` keeps its layout together through a
     /// resize by hand and breaks it on a move.
-    private func windowFrameChanged(_ element: AXUIElement) {
-        guard Date() > tilingSettledAt, let id = AXPrivate.windowID(of: element) else { return }
+    private func windowFrameChanged(_ id: CGWindowID) {
+        // The news of a display can come after the moves it caused.
+        displaysChanged()
+        guard Date() > tilingSettledAt else { return resizeTracker.noteVisit(id) }
+        // A fullscreen window is on a visit from its layout, which its moves are not about.
+        if id == model.maximizedID {
+            leaveFullscreenIfResized(id)
+            return
+        }
+        if let group = model.tiledGroup(of: id), outdatedLayouts.contains(group.id) {
+            // Moved by macOS to fit the displays there are now; its desktop may just have come into
+            // view. By hand, the layout is the user's again as it is.
+            guard isMouseDown else { return relayoutOutdated() }
+            outdatedLayouts.remove(group.id)
+        }
         resizeTracker.frameChanged(id)
     }
+
+    /// Resized or moved by hand, a fullscreen window no longer covers the others, so they come back
+    /// into the cycle. Looked at once the window has come to rest and the mouse is up.
+    private func leaveFullscreenIfResized(_ id: CGWindowID) {
+        fullscreenCheck?.cancel()
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.model.maximizedID == id, Date() > self.tilingSettledAt,
+                  let window = self.model.windows.first(where: { $0.id == id }) else { return }
+            if NSEvent.pressedMouseButtons != 0 { return self.leaveFullscreenIfResized(id) }
+            guard let frame = WindowTiler.frame(of: window),
+                  !self.isFilled(window, at: frame, in: self.tilingArea(of: [window]), isFullscreen: false)
+            else { return }
+            Diagnostics.note("fullscreen of \(id) ended by hand")
+            self.framesBeforeMaximize[id] = nil
+            self.model.endFocus()
+        }
+        fullscreenCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: check)
+    }
+
+    private var fullscreenCheck: DispatchWorkItem?
 
     /// The layout is no more: its windows stay exactly where they are, simply free again.
     private func breakTiling(_ group: WindowQueueModel.TiledGroup) {
@@ -1165,10 +1611,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The queue order of tiled windows decides their places in the layout, so moving one of them
     /// along the queue lays the group out again — the quickest way to say "this one is the main".
     private func retileIfOrderChanged() {
+        // With part of a layout on its way elsewhere the order is only halfway changed.
+        guard !WindowDragMover.isCarrying else { return }
         for group in model.tiledGroups {
             let windows = model.tiledWindowsInQueueOrder(group)
             let order = windows.map(\.id)
-            guard order.count > 1, order != tiledOrders[group.id] else { continue }
+            guard order.count > 1, order != tiledOrders[group.id],
+                  !waitsForFullscreen(windows, of: group.id) else { continue }
             // A window in fullscreen was put at the head of its workspace by the mode itself, not
             // by the user rearranging the queue; laying the group out again would drag it straight
             // back out of fullscreen. The new order is remembered for when it comes back.
@@ -1180,7 +1629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ?? TileLayout.options(for: windows.count).first
             else { continue }
             let placed = WindowTiler.tile(windows, layout: layout, in: tilingArea(of: windows),
-                                          gaps: WindowTiler.Gaps(prefs: store.prefs))
+                                          gaps: WindowTiler.Gaps(prefs: store.prefs), restoresMinimized: false)
             guard !placed.isEmpty else { continue }
             noteTiled(placed, layout: layout)
         }
@@ -1230,15 +1679,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Brought forward first, so the picture shows it as it looks in front.
         window.element?.perform(kAXRaiseAction)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            let written = ScreenCapture.shared.screenshot(window)
-            guard let self else { return }
-            guard let written else {
-                self.toast?.showCentred(title: "Nothing captured",
-                                        subtitle: "The window could not be photographed")
-                return
+            ScreenCapture.shared.screenshot(window) { written in
+                guard let self else { return }
+                guard let written else {
+                    self.toast?.showCentred(title: "Nothing captured",
+                                            subtitle: "The window could not be photographed")
+                    return
+                }
+                self.toast?.showCentred(title: "Screenshot saved",
+                                        subtitle: written.deletingLastPathComponent().lastPathComponent)
             }
-            self.toast?.showCentred(title: "Screenshot saved",
-                                    subtitle: written.deletingLastPathComponent().lastPathComponent)
         }
     }
 
@@ -1266,19 +1716,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let gaps = WindowTiler.Gaps(prefs: store.prefs)
         for group in model.tiledGroups {
             let windows = model.tiledWindowsInQueueOrder(group)
-            guard windows.count > 1,
+            guard windows.count > 1, !waitsForFullscreen(windows, of: group.id),
                   let layout = TileLayout.options(for: windows.count).first(where: { $0.name == group.layout })
                     ?? TileLayout.options(for: windows.count).first
             else { continue }
             // A window held fullscreen fills the screen on its own; it is refitted below.
             if let maximized = model.maximizedID, group.ids.contains(maximized) { continue }
-            let placed = WindowTiler.tile(windows, layout: layout, in: tilingArea(of: windows), gaps: gaps)
+            let placed = WindowTiler.tile(windows, layout: layout, in: tilingArea(of: windows), gaps: gaps,
+                                          restoresMinimized: false)
             guard !placed.isEmpty else { continue }
             noteTiled(placed, layout: layout)
         }
-        if let id = model.maximizedID, let window = model.windows.first(where: { $0.id == id }) {
-            WindowTiler.fill(window, in: tilingArea(of: [window]), gaps: gaps)
-        }
+        refillFullscreen()
 
         // Windows that were maximized and have not been touched since are still where WindowQueue
         // put them, so they take the new room too. One the user has moved or resized is theirs
@@ -1286,7 +1735,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tiled = Set(model.tiledGroups.flatMap(\.ids))
         for window in model.windows where window.id != model.maximizedID {
             // Windows held in a layout were laid out above; filling one would break its group.
-            guard !tiled.contains(window.id),
+            // Filling a minimized one would bring it out of the Dock.
+            guard !tiled.contains(window.id), !window.isMinimized,
                   framesBeforeMaximize[window.id] != nil,
                   let current = WindowTiler.frame(of: window)
             else { continue }
@@ -1298,6 +1748,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Fills the screen the fullscreen window is on with it again.
+    private func refillFullscreen() {
+        // Filling a minimized one would bring it out of the Dock.
+        guard let id = model.maximizedID, let window = model.windows.first(where: { $0.id == id }),
+              !window.isMinimized else { return }
+        // Our own resize, not the user leaving fullscreen or moving the layout about.
+        tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(2))
+        WindowTiler.fill(window, in: tilingArea(of: [window]), gaps: WindowTiler.Gaps(prefs: store.prefs))
+    }
+
     /// The screen being worked on, less the room the strip keeps for itself.
     private func tilingArea() -> NSRect {
         tilingArea(on: NSScreen.main ?? NSScreen.screens.first)
@@ -1306,9 +1766,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The room on the screen these windows are on (the first one's, for a group spread over
     /// several). Laying out windows already placed must keep them on their own monitor: the
     /// focused screen would pull a group or a maximized window on another one over to it.
-    private func tilingArea(of windows: [ManagedWindow]) -> NSRect {
+    func tilingArea(of windows: [ManagedWindow]) -> NSRect {
         for window in windows {
-            guard let frame = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id),
+            // Asked of the WindowServer first, which answers for a stuck app too.
+            guard let frame = WindowTiler.serverFrame(of: window.id) ?? WindowTiler.frame(of: window),
                   let screen = Monitors.screen(containing: frame)
             else { continue }
             return tilingArea(on: screen)
@@ -1325,9 +1786,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return MonitorPlanner.stripReduced(area, prefs: prefs)
     }
 
-    private func perform(_ action: HotkeyAction) {
+    /// Runs a custom command. It hands the keyboard to whatever it opens, so aiming mode ends first,
+    /// and a window it opens goes to the monitor being worked on, as the launcher's do.
+    private func run(_ command: CustomCommand) {
+        modifierTaps.cancel()
+        if model.aimingID != nil { endAiming(commit: false) }
+        let launch = noteLaunch(direct: true)
+        CommandRunner.run(command.run) { [weak self] status in
+            guard status != 0 else {
+                self?.pendingLaunches.finished(launch, at: Date())
+                return
+            }
+            // Nothing will open, and the next window is one the user opened.
+            self?.pendingLaunches.remove(launch)
+            Diagnostics.note("command \"\(command.title)\" exited with \(status)")
+            if CommandRunner.wasStopped(status) { return }
+            let reason: String
+            switch status {
+            case CommandRunner.notStarted: reason = "The shell did not start"
+            // The login shell reads .zprofile but not .zshrc, where a PATH often ends up.
+            case 127: reason = "The shell could not find it. Try its full path"
+            default: reason = "It exited with status \(status)"
+            }
+            self?.toast?.showCentred(title: "\(command.title) failed", subtitle: reason)
+        }
+    }
+
+    func perform(_ action: HotkeyAction) {
         // Carbon consumes the key event, so the tap detector never sees what interrupted it.
         modifierTaps.cancel()
+
+        if model.aimingID == nil,
+           action.waitsForArrival(isRecording: ScreenCapture.shared.isRecording, isGroupLocked: model.lockedGroupID != nil),
+           heldActions.hold(closes: action == .closeWindow, { [weak self] in self?.perform(action) }) { return }
 
         // While aiming, the cycle shortcuts move the aim rather than the focus.
         if model.aimingID != nil {
@@ -1411,16 +1902,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // with it — a launcher that cannot be typed into is no launcher.
             case .openLauncher, .openRaycastCommand, .showOverview:
                 endAiming(commit: false)
-            case .maximizeWindow, .minimizeWindow, .closeWindow, .moveToStart, .moveToEnd:
+            case .toggleMaximize, .maximizeWindow, .minimizeWindow, .closeWindow, .moveToStart, .moveToEnd:
                 if model.aimedWindows.count > 1 {
                     applyToAimedGroup(action)
                     return
                 }
                 // One window aimed at: the action is about that one, not about whatever happens to
-                // be focused, so the aim becomes the selection before the mode ends.
+                // be focused, so the aim becomes the selection before the mode ends. One that is going
+                // away does not, or its neighbour would take the keyboard from the window in use.
                 let aimed = model.aimedWindows.first
                 endAiming(commit: false)
-                if let aimed { model.select(id: aimed.id, announce: false) }
+                guard let aimed else { return }
+                guard action.selectsAimed else { return action == .closeWindow ? close(aimed) : minimize(aimed) }
+                model.select(id: aimed.id, announce: false)
             default:
                 endAiming(commit: false)
             }
@@ -1482,6 +1976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .closeWindow:
             closeSelectedWindow()
         case .search:
+            undoScroll()
+            endKeyPrompt()
             search?.toggle()
         case .openLauncher:
             noteLaunch()
@@ -1566,18 +2062,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (lines + [hints]).joined(separator: "\n")
     }
 
+    /// A prompt waiting for a key makes way for a mode that takes the keyboard.
+    private func endKeyPrompt() {
+        guard quickMarkGrabber.isActive else { return }
+        quickMarkGrabber.end()
+        toast?.endPrompt()
+    }
+
+    /// The windows of the mark's app that come back once the app is shown again.
+    private func hiddenWindows(of mark: QuickMark) -> Set<CGWindowID> {
+        guard let id = mark.windowID, model.hiddenIDs.contains(id), Self.hiddenApp(of: mark) != nil else { return [] }
+        return SpacesBridge.existing([id])
+    }
+
+    private static func hiddenApp(of mark: QuickMark) -> NSRunningApplication? {
+        mark.bundleID.flatMap { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: \.isHidden)
+        }
+    }
+
     private func jumpToQuickMark(keyCode: Int) {
         guard let mark = quickMarks.marks[keyCode] else {
             toast?.showCentred(title: "Nothing on \(KeyCombo.keyName(for: UInt32(keyCode)))",
                                subtitle: "\(store.prefs.combo(for: .bindWindowKey).displayString) binds a window to a key")
             return
         }
-        switch mark.target(in: model.windows, recent: quickMarks.recent, current: model.selectedID) {
+        switch mark.target(in: model.windows, recent: quickMarks.recent, current: model.selectedID,
+                           hidden: hiddenWindows(of: mark)) {
         case .window(let id):
             guard let window = model.windows.first(where: { $0.id == id }) else { return }
             Diagnostics.note("quick jump key=\(keyCode) -> \(window.appName) id=\(id)")
-            model.select(id: id, announce: true)
+            model.selectWithinReach(id: id, announce: true)
             focus(window)
+        case .hidden(let id):
+            showHidden(id, of: mark)
         case .launch(let bundleID):
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { fallthrough }
             Diagnostics.note("quick jump key=\(keyCode) launches \(bundleID)")
@@ -1585,6 +2103,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         case .gone:
             toast?.showCentred(title: "“\(mark.title)” is gone", subtitle: "Bind the key again to reuse it")
+        }
+    }
+
+    /// Shows a hidden app again and goes to one window of it once that is back in the queue.
+    private func showHidden(_ id: CGWindowID, of mark: QuickMark) {
+        guard let app = Self.hiddenApp(of: mark) else { return }
+        Diagnostics.note("quick jump shows \(mark.appName) again for id=\(id)")
+        app.unhide()
+        enumerator?.refresh()
+        let request = WindowFocuser.requestCount, space = spaceRequest, picks = self.picks
+        Settling.wait(upTo: 2, until: { [weak self] in self?.model.windows.contains { $0.id == id } != false }) { [weak self] in
+            // Not over something else the user went to meanwhile.
+            guard let self, WindowFocuser.requestCount == request, self.spaceRequest == space,
+                  self.picks == picks, self.model.aimingID == nil,
+                  let window = self.model.windows.first(where: { $0.id == id }) else { return }
+            self.model.selectWithinReach(id: id, announce: true)
+            self.focus(window)
         }
     }
 
@@ -1769,11 +2304,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A menu opened from the keyboard takes keys only while WindowQueue is active; whatever was
         // in front gets the keyboard back once it closes.
         let previous = NSWorkspace.shared.frontmostApplication
+        // A window still getting the keyboard would take it from the menu. It gets it after.
+        let isScrolling = cancelScrollFocus()
+        let awaited = isScrolling ? model.selectedID : WindowFocuser.pendingTargetID
+        if awaited != nil { WindowFocuser.cancel() }
         NSApp.activate()
         MenuKeyMapper(prefs: store.prefs).whileOpen {
             menu.popUp(positioning: nil, at: screenPoint, in: nil)
         }
-        if !outcome.prompts, let previous, previous.processIdentifier != getpid() { previous.activate() }
+        if !outcome.prompts, let window = model.windows.first(where: { $0.id == awaited }) {
+            giveKeyboardBack(to: window)
+        } else if !outcome.prompts, let previous, previous.processIdentifier != getpid() { previous.activate() }
     }
 
     /// Top-left corner (screen coordinates, as `NSMenu.popUp(…in: nil)` takes it) of a menu of
@@ -1950,6 +2491,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         relayout(Array(layouts))
     }
 
+    /// Focuses a window after a menu or a prompt. While aiming that leaves its monitor be, or the aim
+    /// would go there too.
+    private func giveKeyboardBack(to window: ManagedWindow) {
+        guard model.aimingID != nil else { return focus(window, warpCursor: false) }
+        WindowFocuser.focus(window, workspaceIndex: model.workspaceNumber(of: window),
+                            siblingCount: model.windows.count { $0.pid == window.pid })
+    }
+
     /// Asks for a window's name in a small alert, then hands the keyboard back to the window.
     private func promptForName(of window: ManagedWindow) {
         let marks = WindowMarks.shared
@@ -1983,8 +2532,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let previous, previous.processIdentifier != getpid() {
             previous.activate()
-        } else {
-            focus(window, warpCursor: false)
+        } else if let window = model.aimingID != nil ? model.selectedWindow : window {
+            // Aiming moves neither the selection nor the keyboard.
+            giveKeyboardBack(to: window)
         }
         if saved, model.aimingID != nil {
             endAiming(commit: false)
@@ -1998,9 +2548,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// show (and so the queue, and the selection) is still the one being left: a step taken then
     /// would land on a window back there and carry the user straight back. So the steps wait for
     /// the jump to land and are then taken from the window in front on the new workspace.
-    private func cycleFocus(by delta: Int) {
-        if let target = SpaceSwitcher.destination {
+    private func cycleFocus(by delta: Int, warpCursor: Bool = true) {
+        // Asked for after something else that waits, it takes its turn.
+        if !heldActions.isEmpty,
+           heldActions.hold({ [weak self] in self?.cycleFocus(by: delta, warpCursor: warpCursor) }) { return }
+        if let target = heldActions.heading {
             pendingCycle += delta
+            pendingCycleWarps = warpCursor
             if pendingCycleTarget == nil {
                 Diagnostics.note("cycle \(delta) held until the jump to \(target) lands")
                 pendingCycleTarget = target
@@ -2010,13 +2564,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        if let window = model.cycle(by: delta) { focus(window) }
+        if let window = model.cycle(by: delta) { focus(window, warpCursor: warpCursor) }
     }
 
     private func cycleOnArrival(until deadline: Date) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
-            if SpaceSwitcher.destination != nil, Date() < deadline {
+            // Where a window is being carried to, it is known to be only once that is over.
+            if WindowDragMover.isCarrying || SpaceSwitcher.destination != nil && Date() < deadline {
                 self.cycleOnArrival(until: deadline)
                 return
             }
@@ -2025,7 +2580,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.pendingCycle = 0
             self.pendingCycleTarget = nil
             self.enumerator?.refreshSpaceState()
-            if let target, SpacesBridge.shared.isShowing(target),
+            // Aiming started meanwhile has the strip.
+            guard self.model.aimingID == nil else { return }
+            let hasArrived = target.map(SpacesBridge.shared.isShowing) ?? false
+            if let target { self.workOnMonitor(ofSpace: target) }
+            if let target, hasArrived,
                self.model.selectedWindow?.spaceID != target {
                 // Start from the window on top over there, the one the user now sees in front.
                 let candidates = self.model.visibleWindows.filter { $0.spaceID == target && !$0.isMinimized }
@@ -2040,17 +2599,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             guard steps != 0, let window = self.model.cycle(by: steps) else { return }
-            self.focus(window)
+            self.focus(window, warpCursor: self.pendingCycleWarps)
+            self.heldActions.led(to: window.id, arrived: hasArrived)
         }
+    }
+
+    /// The desktop the user last set out for, by switching to it or to a window there.
+    private(set) var headedSpace: UInt64?
+
+    /// The user goes to a desktop. A window being carried to another one, and cycle steps waiting for
+    /// another one, are not to take them there.
+    func leaves(for space: UInt64) {
+        headedSpace = space
+        WindowDragMover.userGoes(to: space)
+        guard let steps = pendingCycleTarget, steps != space else { return }
+        pendingCycle = 0
+        pendingCycleTarget = space
+    }
+
+    /// macOS counts another screen as the main one only a moment after a desktop there was gone to.
+    private func workOnMonitor(ofSpace space: UInt64) {
+        guard SpacesBridge.shared.isShowing(space) else { return }
+        enumerator?.goTo(monitor: model.monitors.first { $0.spaceIDs.contains(space) }?.id, for: .hover)
+    }
+
+    /// Actions on the selected window asked for while a workspace jump was still on its way. The
+    /// selection is a window of the desktop being left until then.
+    private lazy var heldActions = HeldActions(.init(
+        destination: { SpaceSwitcher.destination },
+        carryTarget: { WindowDragMover.target },
+        isShowing: { SpacesBridge.shared.isShowing($0) },
+        stepsTarget: { [unowned self] in pendingCycleTarget },
+        arrive: { [unowned self] in arrive(on: $0, at: $1) },
+        selected: { [unowned self] in model.selectedWindow.map { ($0.id, $0.pid, $0.spaceID) } },
+        picks: { [unowned self] in picks },
+        successor: { [unowned self] in model.selectedID.flatMap { model.successor(closing: $0)?.id } },
+        exists: { [unowned self] id in model.windows.contains { $0.id == id } },
+        later: { DispatchQueue.main.asyncAfter(deadline: .now() + $0, execute: $1) }))
+
+    /// Selects the window held actions are for. Not once the user has started aiming.
+    private func arrive(on desktop: UInt64, at meant: CGWindowID?) -> Bool {
+        enumerator?.refreshSpaceState()
+        if meant == nil { workOnMonitor(ofSpace: desktop) }
+        guard model.aimingID == nil,
+              let window = meant.map({ id in model.windows.first { $0.id == id } })
+                ?? model.windowInUse(on: desktop, frontToBack: WindowTiler.frontToBackIDs())
+        else { return false }
+        if model.selectedID != window.id { model.select(id: window.id, announce: false) }
+        return true
     }
 
     /// Cycle steps asked for while a workspace jump was still on its way, and where it was going.
     private var pendingCycle = 0
+    /// Not for the wheel: the pointer has to stay on the strip to go on scrolling it.
+    private var pendingCycleWarps = true
     private var pendingCycleTarget: UInt64?
+
+    /// The window that had the selection, and the keyboard, before the wheel moved the selection on.
+    private var scrolledFrom: CGWindowID?
+
+    /// - Returns: whether a focus was waiting for the wheel to rest.
+    @discardableResult
+    private func cancelScrollFocus() -> Bool {
+        defer { scrollFocusWork = nil }
+        scrollFocusWork?.cancel()
+        return scrollFocusWork != nil
+    }
+
+    /// The selection has followed the keyboard to a window.
+    func focusFollowed(to id: CGWindowID) {
+        // With the wheel yet to rest, this is where its pick goes back to now.
+        if scrollFocusWork != nil { scrolledFrom = id }
+        raiseLayoutOnceFocused(id)
+    }
+
+    /// The selection goes back to where the keyboard stayed, when a focus was waiting for the wheel.
+    func undoScroll() {
+        guard cancelScrollFocus() else { return }
+        guard let from = scrolledFrom, model.windows.contains(where: { $0.id == from }) else {
+            // It began on an empty workspace.
+            return model.updateEmptySlot(clearingSelection: true)
+        }
+        model.select(id: from, announce: false)
+    }
+
+    /// The user goes to a workspace. What the wheel picked and never focused is not where they are.
+    /// - Parameter focusesSelected: the switch is made by focusing the selected window there.
+    func endScroll(isShown: Bool, focusesSelected: Bool) {
+        if focusesSelected, !isShown { cancelScrollFocus() } else { undoScroll() }
+    }
+
+    /// The selection was to go back to the window with the keyboard, while aiming.
+    var isFollowDue = false
+
+    /// How many times that was asked for.
+    private(set) var frontFollows = 0
+
+    /// The selection goes back to the window with the keyboard, unless something else is focused first.
+    private func followFrontSoon() {
+        frontFollows += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.enumerator?.followFront() }
+    }
 
     /// Scrolling moves the selection immediately but defers focusing: spinning through the queue
     /// would otherwise fire a burst of app activations and workspace switches on the way past.
-    private func scrolled(by steps: Int) {
+    /// - Parameter monitor: the display of the strip scrolled over, whose queue it goes through.
+    func scrolled(by steps: Int, onStripOf monitor: CGDirectDisplayID?) {
+        var steps = steps
+        // Turning the wheel over the strip is moving on from the finder, as a click there is.
+        if search?.isOpen == true { search?.close() }
+        // The layout menu, once entered, has the wheel wherever the pointer is.
+        switch tilingMenu.state.isFocused ? .stay : model.visit(stripOn: monitor) {
+        case .stay: break
+        case .nothing: return
+        case .go(let monitor):
+            let isAiming = model.aimingID != nil, before = model.currentMonitorID
+            // A group stepped into is on the strip being left.
+            if isAiming, monitor != before { model.leaveAimedGroup() }
+            enumerator?.goTo(monitor: monitor, for: isAiming ? .aim : .wheel(focusDelay: store.prefs.scrollFocusDelay))
+            if isAiming, model.currentMonitorID != before {
+                // The aim is put on the first window there, which is the first step forward.
+                if steps > 0 { steps -= 1 }
+                aimChanged()
+            }
+        }
         // While aiming, the wheel moves the aim like the cycle shortcuts do, focusing nothing.
         if model.aimingID != nil {
             for _ in 0..<abs(steps) {
@@ -2058,10 +2730,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // Mid-jump the queue is still the old workspace's; see `cycleFocus`.
+        if heldActions.heading != nil {
+            cycleFocus(by: steps, warpCursor: false)
+            return
+        }
+        let before = model.selectedID
         guard model.cycle(by: steps) != nil else { return }
-        scrollFocusWork?.cancel()
+        if !cancelScrollFocus() {
+            scrolledFrom = before
+            // The user had gone elsewhere since, and coming back to that window is no old news.
+            if before != lastFocusedID { lastFocusedID = nil }
+        }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let window = self.model.selectedWindow else { return }
+            guard let self else { return }
+            self.scrollFocusWork = nil
+            guard let window = self.model.selectedWindow else { return }
             // The pointer is on the strip because the user is using it there; leave it be.
             self.focus(window, warpCursor: false)
         }
@@ -2071,8 +2755,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Frames windows had before they were maximized, so the same shortcut puts them back.
-    private var framesBeforeMaximize: [CGWindowID: NSRect] = [:]
-    /// The monitor `focusMonitor` last sent only the pointer to, and the selection then.
+    var framesBeforeMaximize: [CGWindowID: NSRect] = [:]
+
+    /// Whether a window still has the frame it got when it was filled, or fills the screen anyway.
+    private func isFilled(_ window: ManagedWindow, at frame: NSRect, in area: NSRect, isFullscreen: Bool) -> Bool {
+        MonitorPlanner.isFilled(frame, area: area, gaps: WindowTiler.Gaps(prefs: store.prefs),
+                                given: WindowTiler.filledFrame(of: window.id), isFullscreen: isFullscreen)
+    }
+
+    /// The monitor `focusMonitor` or `goToShownSpace` last sent only the pointer to, and the selection then.
     private var pointerOnlyMonitor: (display: CGDirectDisplayID, selectedID: CGWindowID?)?
 
     /// The group the aim rests on alone: one aimed window's group, or a group's tile aimed at whole.
@@ -2091,8 +2782,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let soleGroup = groupAimedAlone, let target = aimed.first {
                 endAiming(commit: false)
                 let count = soleGroup.ids.count
+                // The windows stay where they are, and so do the selection and the keyboard.
                 model.ungroup(containing: target.id)
-                model.select(id: target.id, announce: false)
                 announceGroup("Ungrouped \(count) windows")
                 return
             }
@@ -2123,12 +2814,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.lockedGroupID == nil, model.aimingID != nil {
             let group = model.aimedGroup ?? model.aimInsideGroupID.flatMap { id in model.groups.first { $0.id == id } }
                 ?? model.aimingID.flatMap { model.group(of: $0) }
-            guard let group, let first = model.members(of: group).first else {
+            guard let group, let id = model.windowToLock(in: group),
+                  let window = model.windows.first(where: { $0.id == id }) else {
                 toast?.showCentred(title: "Nothing to lock", subtitle: "Aim at a group to lock cycling to it")
                 return
             }
             endAiming(commit: false)
-            model.select(id: first.id, announce: false)
+            // Selected without the keyboard, it would be the one the next close goes to.
+            if model.selectedID != id {
+                model.select(id: id, announce: false)
+                focus(window)
+            }
         }
         let wasLocked = model.lockedGroupID
         if let group = model.toggleGroupLock() {
@@ -2149,7 +2845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // The queue as the drop would leave it.
-        var order = model.visibleWindows
+        var order = model.stripWindows(onMonitor: model.monitorID(of: window))
         guard let origin = order.firstIndex(where: { $0.id == window.id }) else { return }
         let moved = order.remove(at: origin)
         order.insert(moved, at: min(max(target, 0), order.count))
@@ -2191,7 +2887,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Invisible mode hides the strip outside aiming, and a group's strip on its own — with no
         // strip to carry on from — is not a thing to leave on screen.
         let hiddenUntilAiming = store.prefs.invisibleStrip && model.aimingID == nil && strip?.peekDisplay == nil
-        guard !hiddenUntilAiming, let group = model.openGroup ?? aimed else {
+        let belongs = GroupPanelController.belongsOnScreen(hasStrip: strip?.contentFrame() != nil, isStripOff: store.prefs.stripDisplay == .hidden,
+                                                           isAiming: model.aimingID != nil)
+        guard !hiddenUntilAiming, belongs, let group = model.openGroup ?? aimed else {
             groupPanel.hide()
             strip?.companionLength = 0
             strip?.isReplacedByGroup = false
@@ -2226,7 +2924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .off: doors = (false, false)
         }
         strip?.companionLength = placement == .beside
-            ? groupPanel.length(for: windows, covered: covered, aiming: aiming, doors: doors) : 0
+            ? groupPanel.length(for: windows, covered: covered, maximized: model.maximizedID, aiming: aiming, doors: doors) : 0
         groupPanel.show(number: group.id, windows: windows, selected: model.selectedID,
                         peek: model.openGroup == nil,
                         aimingID: model.aimingID, aimedIDs: model.aimedIDs, coveredIDs: covered,
@@ -2268,8 +2966,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for window in group { minimize(window) }
             announceGroup("Minimized \(count) windows")
         case .closeWindow:
-            for window in group { close(window) }
-            announceGroup("Closed \(count) windows")
+            let closing = Set(group.map(\.id)), asked = whereTheUserIs
+            let closeAll = { [weak self] (group: [ManagedWindow]) in
+                for window in group { self?.close(window, along: closing, lookedUpSince: asked) }
+                self?.announceGroup("Closed \(count) windows")
+            }
+            // Without its element a window is gone to first, and several of those would each cut the
+            // way to the one before short.
+            if group.contains(where: { $0.element == nil }) { withReachableElements(group, then: closeAll) } else { closeAll(group) }
         case .moveToStart:
             model.move(ids: group.map(\.id), toVisiblePosition: 0)
             announceGroup("Moved \(count) windows to the start of the queue")
@@ -2287,9 +2991,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toast?.showCentred(title: title, subtitle: "WindowQueue")
     }
 
-    private func minimize(_ window: ManagedWindow) {
-        let element = window.element ?? WindowSpaceMover.element(for: window)
-        element?.setAttribute(kAXMinimizedAttribute, value: kCFBooleanTrue)
+    func minimize(_ window: ManagedWindow) {
+        // The wheel's focus, still to come, would take it out of the Dock again.
+        // The keyboard is still with the window before.
+        if cancelScrollFocus() { followFrontSoon() }
+        guard let element = window.element ?? WindowSpaceMover.element(for: window) else {
+            // On a desktop not visited yet, which the app does not list.
+            return withReachableElements([window]) { $0.first?.element?.setAttribute(kAXMinimizedAttribute, value: kCFBooleanTrue) }
+        }
+        element.setAttribute(kAXMinimizedAttribute, value: kCFBooleanTrue)
     }
 
     /// Moves and, where it has to, shrinks windows so that none of them covers another, leaving
@@ -2297,7 +3007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// now is decluttered, each screen on its own; otherwise just these, among themselves.
     private func declutter(_ chosen: [ManagedWindow]?) {
         let onScreen = WindowTiler.onScreenWindowIDs()
-        let candidates = (chosen ?? model.windows).filter { !$0.isMinimized && onScreen.contains($0.id) }
+        let candidates = Declutter.candidates(chosen ?? model.windows, onScreen: onScreen, spaceOrder: model.spaceOrder)
         guard candidates.count > 1 else {
             toast?.showCentred(title: "Nothing to declutter", subtitle: "Fewer than two windows on screen")
             return
@@ -2320,35 +3030,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             byScreen[screen, default: []].append((window, frame))
         }
 
-        var moved: [ManagedWindow] = []
+        var moved = 0
+        declutterRuns = []
         for (screen, entries) in byScreen {
             let area = tilingArea(on: NSScreen.screens[screen]).insetBy(dx: gaps.outer, dy: gaps.outer)
             let preferred = entries.map { PreferredSizes.shared.size(for: $0.window) }
-            // A tiled window already has as much of its preferred size as its layout could give it.
             let starts = zip(entries, preferred).map { entry, size in
-                model.tiledGroup(of: entry.window.id) == nil ? size?.applied(to: entry.frame, in: area) ?? entry.frame : entry.frame
+                let isFullscreen = model.maximizedID == entry.window.id
+                return Declutter.start(entry.frame, preferred: size, isTiled: model.tiledGroup(of: entry.window.id) != nil,
+                                       cell: isFullscreen ? framesBeforeMaximize[entry.window.id] ?? entry.frame : nil, in: area)
             }
-            let frames = Declutter.arrange(starts, in: area, gap: max(gaps.inner, 0), preferred: preferred)
-            for (entry, target) in zip(entries, frames) where !WindowTiler.matches(entry.frame, target) {
-                // A window given a new place by hand is no longer the fullscreen or maximized one.
-                if model.maximizedID == entry.window.id { model.endFocus() }
-                framesBeforeMaximize.removeValue(forKey: entry.window.id)
-                // Nor part of a layout: the group is freed where it stands, as a move by hand frees it.
-                if let group = model.tiledGroup(of: entry.window.id) {
-                    model.clearTiled(containing: entry.window.id)
-                    tiledOrders[group.id] = nil
-                    resizeTracker.groupBroken(group.id, members: group.ids)
-                }
-                WindowTiler.restore(entry.window, to: target)
-                moved.append(entry.window)
-            }
+            var run = DeclutterRun(windows: entries.map(\.window), starts: starts, places: entries.map(\.frame),
+                                   area: area, gap: max(gaps.inner, 0), preferred: preferred)
+            moved += settle(&run)
+            declutterRuns.append(run)
         }
-        Diagnostics.note("declutter: moved \(moved.count) of \(windows.count) windows")
-        if moved.isEmpty {
+        Diagnostics.note("declutter: moved \(moved) of \(windows.count) windows")
+        if moved == 0 {
             toast?.showCentred(title: "Nothing to declutter", subtitle: "Every window is already in view")
         } else {
-            announceGroup("Decluttered \(moved.count) of \(windows.count) windows")
+            announceGroup("Decluttered \(moved) of \(windows.count) windows")
         }
+    }
+
+    /// The windows of one screen as they were last decluttered.
+    private struct DeclutterRun {
+        let windows: [ManagedWindow]
+        let starts: [NSRect]
+        /// Where each was told to go, or stood already.
+        var places: [NSRect]
+        let area: NSRect
+        let gap: CGFloat
+        let preferred: [PreferredSize?]
+        let startedAt = Date()
+        var repeats = 0
+    }
+
+    private var declutterRuns: [DeclutterRun] = []
+
+    /// - Returns: how many windows were given another frame.
+    private func settle(_ run: inout DeclutterRun) -> Int {
+        let windows = run.windows, area = run.area
+        let respectsLimits = WindowTiler.respectsSizeLimits
+        // One whose app is stuck gets its frame once that answers, and says nothing until then.
+        let silent = AnswerCheck.silent(among: windows.map(\.pid))
+        func limits(of window: ManagedWindow) -> SizeLimits {
+            guard respectsLimits, !silent.contains(window.pid), let element = window.element else { return .none }
+            return WindowSizeLimits.limits(of: window, element: element)
+        }
+        var places = run.places
+        let moved = Declutter.settle(places, starts: run.starts, in: area, gap: run.gap, preferred: run.preferred,
+                                     limits: windows.map(limits), place: { index, target in
+            let window = windows[index]
+            // A window given a new place by hand is no longer the fullscreen or maximized one.
+            if model.maximizedID == window.id { model.endFocus() }
+            framesBeforeMaximize.removeValue(forKey: window.id)
+            // Nor part of a layout. The group is freed where it stands, as a move by hand frees it.
+            if let group = model.tiledGroup(of: window.id) {
+                model.clearTiled(containing: window.id)
+                tiledOrders[group.id] = nil
+                resizeTracker.groupBroken(group.id, members: group.ids)
+            }
+            WindowTiler.restore(window, to: target)
+            places[index] = target
+            return silent.contains(window.pid) ? nil : WindowTiler.frame(of: window)
+        }, learn: { index, asked, landed in
+            let window = windows[index]
+            guard respectsLimits, let element = window.element, !WindowTiler.isCrossingDisplays(window.id) else { return nil }
+            if WindowSizeLimits.canProbe(window) {
+                let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+                WindowSizeLimits.probe(window, element: element, area: CGRect(x: area.minX, y: primaryHeight - area.maxY,
+                                                                              width: area.width, height: area.height))
+                return limits(of: window)
+            }
+            let screen = NSScreen.screens.max { Self.overlapArea($0.frame, area) < Self.overlapArea($1.frame, area) }
+            guard WindowSizeLimits.isReadable(window),
+                  WindowSizeLimits.learn(window, asked: asked, landed: landed, usable: screen?.visibleFrame.size)
+            else { return nil }
+            return limits(of: window)
+        })
+        run.places = places
+        return moved.count
+    }
+
+    /// An app that resizes late showed only now that a window just decluttered does not take its
+    /// size. The arrangement is made again with that, unless its windows have gone elsewhere since.
+    private func declutterAgain(for id: CGWindowID) {
+        guard let index = declutterRuns.firstIndex(where: { $0.windows.contains { $0.id == id } }) else { return }
+        var run = declutterRuns[index]
+        guard run.repeats < 3, -run.startedAt.timeIntervalSinceNow < 10 else { return }
+        for (place, window) in run.windows.enumerated() {
+            // By the top left corner, which an app that takes another size keeps.
+            guard model.tiledGroup(of: window.id) == nil, model.maximizedID != window.id,
+                  WindowTiler.filledFrame(of: window.id) == nil,
+                  model.windows.first(where: { $0.id == window.id })?.spaceID == window.spaceID,
+                  let now = WindowTiler.frame(of: window),
+                  abs(now.minX - run.places[place].minX) <= 2, abs(now.maxY - run.places[place].maxY) <= 2
+            else { return }
+            run.places[place] = now
+        }
+        run.repeats += 1
+        Diagnostics.note("declutter: \(id) settled at another size, arranging again")
+        _ = settle(&run)
+        declutterRuns[index] = run
     }
 
     private static func overlapArea(_ a: NSRect, _ b: NSRect) -> CGFloat {
@@ -2367,9 +3151,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dropFocusFlash()
         var window = window
         window.element = window.element ?? WindowSpaceMover.element(for: window)
-        // Its old frame is still worth keeping: the fullscreen shortcut can put it back later.
-        if framesBeforeMaximize[window.id] == nil {
-            framesBeforeMaximize[window.id] = WindowTiler.frame(of: window)
+        if window.element == nil {
+            // On a desktop not visited yet, which the app does not list.
+            withReachableElements([window]) { [weak self] ready in
+                if let window = ready.first, window.element != nil { self?.maximize(window, bringUp: false) }
+            }
+            if bringUp { self.bringUp(window) }
+            return
+        }
+        let area = tilingArea(of: [window])
+        // Its old frame is still worth keeping: the fullscreen shortcut can put it back later. The
+        // latest one, unless the window fills the screen already.
+        if let current = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id), framesBeforeMaximize[window.id] == nil
+            || !isFilled(window, at: current, in: area, isFullscreen: model.maximizedID == window.id) {
+            framesBeforeMaximize[window.id] = current
         }
         // Maximizing takes the window out of its layout, as moving it by hand would. (Fullscreen
         // does not: that is a visit, and the window comes back to its place.)
@@ -2377,7 +3172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Diagnostics.note("tiling broken by maximizing window \(window.id)")
             breakTiling(group)
         }
-        WindowTiler.fill(window, in: tilingArea(of: [window]), gaps: WindowTiler.Gaps(prefs: store.prefs))
+        WindowTiler.fill(window, in: area, gaps: WindowTiler.Gaps(prefs: store.prefs))
         if bringUp { self.bringUp(window) }
     }
 
@@ -2389,42 +3184,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WindowFocuser.focus(window,
                             workspaceIndex: model.workspaceNumber(of: window),
                             siblingCount: model.windows.count { $0.pid == window.pid })
+        followToMonitor(of: window, for: .focus(window.id))
     }
 
     /// Fills the screen with the selected window, less the strip's room; again restores it.
-    private func toggleMaximize() {
+    private func toggleMaximize(isLookedFor: Bool = false) {
         guard var window = model.selectedWindow else { return }
         dropFocusFlash()
         window.element = window.element ?? WindowSpaceMover.element(for: window)
+        if window.element == nil {
+            // On a desktop not visited yet, which the app does not list. Fullscreen without it filling
+            // the screen would only fold the others away behind it.
+            guard !isLookedFor else { return }
+            withReachableElements([window]) { [weak self] _ in
+                guard self?.model.selectedID == window.id else { return }
+                self?.toggleMaximize(isLookedFor: true)
+            }
+            // At once, which also keeps the selection from going back to the window in front meanwhile.
+            return bringUp(window)
+        }
         let area = tilingArea(of: [window])
 
         // Fullscreen is a toggle, not a new arrangement: a window in a layout keeps its place in
         // it, goes fullscreen over the top, and comes back to it. Neither step frees the group.
-        tilingSettledAt = Date().addingTimeInterval(2)
+        tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(2))
 
-        let current = WindowTiler.frame(of: window)
+        // Read once, since a stuck app takes a second to say nothing.
+        let current = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id)
         Diagnostics.note("fullscreen \(window.appName) id=\(window.id) element=\(window.element != nil) frame=\(current.map { "\($0)" } ?? "nil") area=\(area) stored=\(framesBeforeMaximize[window.id].map { "\($0)" } ?? "none")")
 
         if let stored = framesBeforeMaximize[window.id],
-           let frame = WindowTiler.frame(of: window), fills(frame, area) {
+           let frame = current,
+           isFilled(window, at: frame, in: area, isFullscreen: model.maximizedID == window.id) {
             framesBeforeMaximize[window.id] = nil
             // Kept from before the window went to another monitor (dragged there, say): restore it
             // at the same place on the screen it is on now, never back on the old one.
             let previous = MonitorPlanner.restoreFrame(stored, current: frame, area: area, displays: orderedDisplays())
             WindowTiler.restore(window, to: previous)
-            model.endFocus()
+            // Another window can be the one in fullscreen mode, this one having only been maximized.
+            if model.maximizedID == window.id { model.endFocus() }
+            // Aimed at from another window, it is selected but does not have the keyboard yet.
+            bringUp(window)
             return
         }
-        framesBeforeMaximize[window.id] = WindowTiler.frame(of: window)
+        framesBeforeMaximize[window.id] = current
         WindowTiler.fill(window, in: area, gaps: WindowTiler.Gaps(prefs: store.prefs))
         bringUp(window)
         if store.prefs.focusMaximizedWindow { model.beginFocus(on: window.id) }
-    }
-
-    /// Near enough to the maximized frame to count as maximized (`MonitorPlanner.fills`, outer gap
-    /// included).
-    private func fills(_ frame: NSRect, _ area: NSRect) -> Bool {
-        MonitorPlanner.fills(frame, area, gaps: WindowTiler.Gaps(prefs: store.prefs))
     }
 
     /// The connected screens left to right, as `MonitorPlanner` takes them, each with its room.
@@ -2441,32 +3247,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         close(window)
     }
 
-    private func close(_ window: ManagedWindow) {
-        // Hand the selection to a neighbour up front: the window is about to stop existing, and
-        // otherwise the selection would fall back to the top of the queue when it does.
-        // On the workspace in view, only a window that is also here can take over; with none left
-        // the strip falls back to an empty slot once the window is gone.
+    /// Changes as soon as the user goes to another window or workspace.
+    private struct UserPlace: Equatable {
+        var picks: Int, spaceRequest: Date, selectedID: CGWindowID?
+    }
+    private var whereTheUserIs: UserPlace {
+        .init(picks: picks, spaceRequest: lastSpaceRequest, selectedID: model.selectedID)
+    }
+
+    /// - Parameter along: every window closing in the same go; none of them can take over.
+    /// - Parameter lookedUpSince: a missing element has been looked for already, and where the user was then.
+    private func close(_ window: ManagedWindow, along: Set<CGWindowID> = [], lookedUpSince: UserPlace? = nil) {
+        // A neighbour takes over from the window in use once that is really gone: one that asks to
+        // save first may yet stay, and the next close must not hit the neighbour instead.
         let onCurrentSpace = window.spaceID != nil && window.spaceID == model.currentSpaceID
-        let successor = onCurrentSpace
-            ? window.spaceID.flatMap { model.nearestWindow(on: $0, to: window.id, in: model.windows.map(\.id)) }
-            : model.neighbour(after: window.id)
+        let successor = model.successor(closing: window.id, along: along)
+        let leavesEmpty = onCurrentSpace && window.spaceID.flatMap {
+            model.nearestWindow(on: $0, to: window, in: model.windows.map(\.id), excluding: along)
+        } == nil
 
         Diagnostics.note("close \(window.appName) id=\(window.id) space=\(window.spaceID.map(String.init) ?? "none") "
                          + "current=\(model.currentSpaceID.map(String.init) ?? "none") "
                          + "successor=\(successor.map { "\($0.appName) \($0.id)" } ?? "none")")
-        WindowCloser.close(window,
-                           workspaceIndex: model.workspaceNumber(of: window),
-                           siblingCount: model.windows.count { $0.pid == window.pid })
-
-        if let successor {
-            model.select(id: successor.id, announce: false)
-            // The window taking over is on the workspace in view, so bringing it up travels nowhere.
-            if onCurrentSpace { bringUpSuccessor(successor.id, of: window) }
+        // Checking up on a focus just given to it would fight for a window that is going.
+        if WindowFocuser.pendingTargetID == window.id { WindowFocuser.cancel() }
+        let index = model.workspaceNumber(of: window), siblings = model.windows.count { $0.pid == window.pid }
+        let asked = lookedUpSince ?? whereTheUserIs
+        let closeNow = { [weak self] (window: ManagedWindow) in
+            WindowCloser.close(window, workspaceIndex: index, siblingCount: siblings) {
+                guard let self else { return false }
+                return WindowCloser.mayGo(exists: Self.windowExists(window.id), isMinimized: window.isMinimized,
+                                          userMovedOn: self.whereTheUserIs != asked)
+            }
         }
+        if window.element != nil || lookedUpSince != nil {
+            closeNow(window)
+        } else {
+            // On a desktop not visited yet, which the app does not list. Without looking for it the
+            // window would have to be gone to first, and nothing would bring the user back.
+            withReachableElements([window]) { closeNow($0.first ?? window) }
+        }
+
+        // One on the workspace in view is brought up; elsewhere that would travel, so it is only
+        // selected.
+        if let successor { handOver(to: successor.id, from: window, bringUp: onCurrentSpace) }
         // Closing the last window here leaves an empty workspace, and macOS likes to answer that by
         // activating some other application — which, with switching-on-activate off, can carry us
         // somewhere else entirely. The user closed a window; they did not ask to travel.
-        if onCurrentSpace, successor == nil, let here = model.currentSpaceID {
+        // A fullscreen space goes with its window, so there is no staying on it.
+        if leavesEmpty, let here = model.currentSpaceID, model.spaceOrder.contains(here) {
             holdSpace = (here, Date().addingTimeInterval(2))
             Diagnostics.note("holding workspace \(here) after closing its last window")
         }
@@ -2487,6 +3316,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// on. Left to macOS, the keyboard stays with the closed window's app, often with no window at
     /// all, and a layout the successor belongs to never comes up: its raise waits for that app.
     private func bringUpSuccessor(_ successorID: CGWindowID, of closed: ManagedWindow) {
+        handOver(to: successorID, from: closed, bringUp: true)
+    }
+
+    private func handOver(to successorID: CGWindowID, from closed: ManagedWindow, bringUp: Bool) {
         successorRequest &+= 1
         let request = successorRequest
         let start = Date()
@@ -2496,43 +3329,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let successor = model.windows.first(where: { $0.id == successorID }) else { return }
             let now = Date()
             let onScreen = Self.windowExists(closed.id)
-            if !onScreen, goneAt == nil { goneAt = now }
+            // Back again. It was only out of sight for a moment, on its way into fullscreen, say.
+            if onScreen { goneAt = nil }
+            if !onScreen, goneAt == nil {
+                goneAt = now
+                if model.selectedID == closed.id { model.select(id: successorID, announce: false) }
+                if !bringUp { return }
+            }
             let front = RunningApps.frontmostPID
+            let isDue = goneAt.map { now.timeIntervalSince($0) >= SuccessorBringUp.settle } ?? false
             let step = SuccessorBringUp.step(.init(
-                selectedID: model.selectedID, successorID: successorID, successorPID: successor.pid,
+                selectedID: model.selectedID, closedID: closed.id, successorID: successorID, successorPID: successor.pid,
                 closedOnScreen: onScreen, sinceGone: goneAt.map { now.timeIntervalSince($0) },
                 elapsed: now.timeIntervalSince(start), frontmostPID: front,
-                frontFocusedID: front == successor.pid && WindowFocuser.isFocused(successor) ? successorID : nil))
+                // Not asked before the window has gone. An app that hangs takes a quarter of a second to
+                // say nothing, at every look.
+                frontFocusedID: goneAt != nil && front == successor.pid && WindowFocuser.isFocused(successor) ? successorID : nil,
+                userLeft: SpaceTravel.hasLeft(successor.spaceID, requested: requestedSpace, requestedAt: lastSpaceRequest, since: start,
+                                              destination: SpaceSwitcher.destination,
+                                              isShowing: successor.spaceID.map(SpacesBridge.shared.isShowing) ?? false),
+                isFullscreen: isDue && ScreenEdgeGuard.isInFullscreen(closed.id)))
             switch step {
             case .wait:
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { look() }
             case .standDown:
                 return
             case .bringUp:
-                guard model.aimingID == nil else { return }
+                // On its way elsewhere with the user, the carry focuses it there.
+                guard !WindowDragMover.isCarrying else { return }
+                guard model.aimingID == nil else { return bringUpAfterAiming(successorID, request: request, picks: picks) }
                 Diagnostics.note("bring up \(successor.appName) id=\(successorID) after \(closed.id) closed")
                 focus(successor, warpCursor: false)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { look() }
     }
 
-    /// Whether the WindowServer still has the window, on any workspace.
+    /// The window that took over is focused once aiming ends, if it is still the one selected then.
+    private func bringUpAfterAiming(_ id: CGWindowID, request: Int, picks: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, request == self.successorRequest, self.picks == picks, self.model.selectedID == id else { return }
+            if self.model.aimingID != nil { return self.bringUpAfterAiming(id, request: request, picks: picks) }
+            guard WindowFocuser.pendingTargetID == nil, SpaceSwitcher.destination == nil,
+                  let window = self.model.windows.first(where: { $0.id == id }),
+                  window.spaceID.map(SpacesBridge.shared.isShowing) == true else { return }
+            self.focus(window, warpCursor: false)
+        }
+    }
+
+    /// Counts what the user has picked, by a click or a shortcut.
+    private var picks = 0
+
+    /// Whether the window is still open, on any workspace. Apps can keep a closed window around, out
+    /// of display (some Firefox-based browsers do), so being known to the WindowServer is not enough.
     private static func windowExists(_ id: CGWindowID) -> Bool {
+        if let orderedIn = SpacesBridge.shared.isOrderedIn(id) { return orderedIn }
         let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]] ?? []
         return list.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }
     }
 
     /// - Parameter warpCursor: false when the focus came from the mouse, which is already where the
     ///   user wants it; the pointer only follows focus changes made from the keyboard.
+    /// The window last asked to be focused.
+    var lastFocusedID: CGWindowID?
+
+    /// The wheel has gone on from that window, and the next one gets its focus once it rests.
+    func hasMovedOn(from id: CGWindowID) -> Bool {
+        scrollFocusWork != nil && id == lastFocusedID && id != model.selectedID
+    }
+
     private func focus(_ window: ManagedWindow, warpCursor: Bool = true) {
+        // Going somewhere on purpose ends the hold on a workspace emptied a moment ago, and a focus
+        // still waiting for the wheel to rest would take this one away again.
+        holdSpace = nil
+        cancelScrollFocus()
+        lastFocusedID = window.id
+        picks += 1
+        if let space = window.spaceID { leaves(for: space) }
         let siblings = model.windows.count { $0.pid == window.pid }
         WindowFocuser.focus(window,
                             workspaceIndex: model.workspaceNumber(of: window),
                             siblingCount: siblings,
                             warpCursor: warpCursor && store.prefs.warpCursorToWindow)
+        followToMonitor(of: window, for: .focus(window.id))
         raiseLayoutOnceFocused(window.id)
         flashFocus(window)
+    }
+
+    /// The monitor of a window just focused is the one worked on from now, before the focus has landed.
+    private func followToMonitor(of window: ManagedWindow, for reason: MonitorHold.Reason) {
+        enumerator?.goTo(monitor: model.monitorID(of: window), for: reason)
     }
 
     /// Counts layout raises asked for, so one still waiting for its focus to land stands down when
@@ -2561,8 +3447,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let window = self.model.windows.first(where: { $0.id == id }) else { return false }
             return RunningApps.frontmostPID == window.pid
         }
+        WindowTiler.onLateAnswer = { [weak self] id in
+            guard let self, let group = self.model.tiledGroup(of: id),
+                  !group.ids.contains(where: { $0 == self.model.maximizedID }) else { return }
+            Diagnostics.note("tiling: the app of \(id) answers again; laying group \(group.id) out with it")
+            self.relayout([group.id])
+        }
         WindowTiler.onLateRefusal = { [weak self] id in
-            guard let self, let group = self.model.tiledGroup(of: id) else { return }
+            guard let self else { return }
+            guard let group = self.model.tiledGroup(of: id) else { return self.declutterAgain(for: id) }
             self.relayout([group.id])
         }
     }
@@ -2666,7 +3559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Sends the selected window — or every aimed window, while aiming — to a workspace, and takes
     /// the user there with it: the window is what they were working on. The WindowServer moves
     /// what it will; a window it would only move along with the rest of its app, while that app has
-    /// windows elsewhere, is held by its title bar while the desktop changes, as a person would.
+    /// windows elsewhere, is carried along by the Dock while the desktop changes, or held by its title bar.
     private func moveWindows(toWorkspace index: Int) {
         let windows = model.aimingID != nil ? model.aimedWindows : model.selectedWindow.map { [$0] } ?? []
         if model.aimingID != nil { endAiming(commit: false) }
@@ -2676,8 +3569,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { return }
 
         let target = spaces[index - 1]
+        headedSpace = target
         let result = spaceMover.move(windows, to: target, queue: model.windows)
-        model.relocate(result.arrived.map(\.id), toSpace: target)
+        model.arrived(result.arrived.map(\.id), onSpace: target)
 
         let done = { [weak self] (moved: [ManagedWindow], stayed: [ManagedWindow]) in
             guard let self else { return }
@@ -2687,14 +3581,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let lead = windows.first(where: { movedIDs.contains($0.id) })
                 .flatMap({ lead in self.model.windows.first { $0.id == lead.id } }) {
                 self.model.select(id: lead.id, announce: false)
-                self.focus(lead)
+                self.focus(lead, warpCursor: MonitorPlanner.pointerGoesAlong(
+                    from: NSEvent.mouseLocation, toScreen: SpacesBridge.shared.screen(ofSpace: target)?.frame))
             }
             if let kept = stayed.first {
                 let others = stayed.count > 1 ? " and \(stayed.count - 1) more" : ""
                 self.toast?.show(title: "\(kept.appName) stayed where it was\(others)",
                                  subtitle: "It could not be moved to workspace \(index)", beside: kept.id)
-            } else if let first = windows.first {
-                self.toast?.show(title: windows.count == 1 ? first.displayTitle : "\(windows.count) windows",
+            } else if let first = moved.first {
+                self.toast?.show(title: moved.count == 1 ? first.displayTitle : "\(moved.count) windows",
                                  subtitle: "Moved to workspace \(index)", beside: first.id)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -2707,11 +3602,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         Diagnostics.note("moving \(result.leftBehind.count) window(s) to workspace \(index) by holding it through the switch")
-        WindowDragMover.carry(result.leftBehind, to: target) { [weak self] carried in
+        WindowDragMover.carry(result.leftBehind, to: target, place: { [weak self] in self?.place($0, on: $1) }) { [weak self] carried in
             guard let self else { return }
             self.model.relocate(carried.map(\.id), toSpace: target)
+            // Held back while the windows were on their way one at a time.
+            self.releaseTiledWindowsThatLeft()
+            self.retileIfOrderChanged()
+            // The user went elsewhere on the way, and is not to be fetched back.
+            if WindowDragMover.isCalledOff {
+                self.enumerator?.refresh()
+                return
+            }
             let carriedIDs = Set(carried.map(\.id))
-            done(result.arrived + carried, result.leftBehind.filter { !carriedIDs.contains($0.id) })
+            done(result.arrived + carried, WindowDragMover.stayed(
+                result.leftBehind, arrived: carriedIDs,
+                spaces: SpacesBridge.shared.spaces(forWindows: result.leftBehind.map(\.id))))
         }
     }
 
@@ -2720,8 +3625,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// keeps its place and size relative to the room the screen has, so a half stays a half and a
     /// maximized window fills the other screen; focus follows it there.
     private func moveWindows(toMonitor number: Int?, step: Int = 1) {
-        let windows = model.aimingID != nil ? model.aimedWindows : model.selectedWindow.map { [$0] } ?? []
+        let desktops = Set(SpacesBridge.shared.userSpaceIDs)
+        let picked = model.aimingID != nil ? model.aimedWindows : model.selectedWindow.map { [$0] } ?? []
+        // One in macOS fullscreen stays on its monitor, whatever frame it is given.
+        let windows = picked.filter { BridgedWindowMove.canLeave($0.spaceID, desktops: desktops) }
         if model.aimingID != nil { endAiming(commit: false) }
+        if store.prefs.multiMonitorMode, windows.isEmpty, let kept = picked.first {
+            toast?.show(title: "\(kept.appName) stayed where it was",
+                        subtitle: "It could not be moved to another monitor", beside: kept.id)
+        }
         guard store.prefs.multiMonitorMode, !windows.isEmpty, !WindowDragMover.isCarrying else { return }
         let screens = Monitors.orderedScreens
         let displays = orderedDisplays()
@@ -2763,7 +3675,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             moved.append(window)
         }
         Diagnostics.note("moved \(moved.count) window(s) to monitor \(targetIndex + 1)")
-        guard let first = moved.first else { return }
+        guard var first = moved.first else { return }
+        model.noteMoved(moved.map(\.id), toMonitor: displays[targetIndex].id)
+        if let noted = model.windows.first(where: { $0.id == first.id }) {
+            first.spaceID = noted.spaceID
+            first.frame = noted.frame
+        }
         model.select(id: first.id, announce: false)
         focus(first)
         toast?.show(title: moved.count == 1 ? first.displayTitle : "\(moved.count) windows",
@@ -2771,6 +3688,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.enumerator?.refresh()
         }
+    }
+
+    /// Takes a window to another monitor's screen, to the same place as moving it there would.
+    private func place(_ window: ManagedWindow, on screen: NSScreen) {
+        guard let index = Monitors.orderedScreens.firstIndex(of: screen) else { return }
+        // Its news of having moved is not the user taking it out of its layout.
+        tilingSettledAt = max(tilingSettledAt, Date().addingTimeInterval(2))
+        var window = window
+        window.element = window.element ?? WindowSpaceMover.element(for: window)
+        let displays = orderedDisplays()
+        guard case .move(let target, _, let moves) = MonitorPlanner.planMove(
+            [(window.id, WindowTiler.serverFrame(of: window.id))], toMonitor: index + 1, displays: displays,
+            gaps: WindowTiler.Gaps(prefs: store.prefs)), let move = moves.first
+        else { return }
+        relocate(window, move.landing, from: displays[move.from].area, toArea: displays[target].area)
     }
 
     /// Puts a window where `MonitorPlanner.relocate` lands it on another screen's room.
@@ -2781,7 +3713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let carried = MonitorPlanner.carried(framesBeforeMaximize[window.id], from: sourceArea, to: targetArea) {
             framesBeforeMaximize[window.id] = carried
         }
-        if landing.fills {
+        // One too small to fill the screen it was on is filled again too, or undoing it would stop working.
+        let isFilled = WindowTiler.filledFrame(of: window.id).map { filled in
+            WindowTiler.frame(of: window).map { WindowTiler.matches($0, filled) } == true
+        } == true
+        if landing.fills || isFilled {
             WindowTiler.fill(window, in: targetArea, gaps: WindowTiler.Gaps(prefs: store.prefs))
         } else {
             let size = PreferredSizes.shared.size(for: window)
@@ -2792,26 +3728,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The monitor worked on: the selected window's, as the key screen lags behind (or never
     /// follows) focus that is slow to land — or the one the pointer was last sent to empty-handed.
     private func workedOnDisplay() -> CGDirectDisplayID? {
-        if let pointed = pointerOnlyMonitor, pointed.selectedID == model.selectedID { return pointed.display }
+        let pointer = NSEvent.mouseLocation
+        let under = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }.flatMap(Monitors.displayID(of:))
+        if let pointed = MonitorPlanner.pointed(pointerOnlyMonitor, selectedID: model.selectedID, pointerOn: under) {
+            return pointed
+        }
         return model.selectedWindow.flatMap(model.monitorID(of:)) ?? NSScreen.main.flatMap(Monitors.displayID(of:))
     }
 
     // MARK: - Launching onto the monitor worked on
 
-    /// Where a launcher was opened from. macOS puts an app's new window on the screen the app last
-    /// used (or the launcher's), so the next window to open is brought to the monitor worked on.
-    /// `shown` is the desktop each display had on show then, to undo a slide the launch caused;
-    /// `focus` is what had the focus then, to tell whether the user has gone elsewhere since.
-    private var launchTarget: (display: CGDirectDisplayID, at: Date, shown: [String: UInt64],
-                               focus: LaunchFocus.Launch)?
+    private var pendingLaunches = PendingLaunches()
+
+    /// When the selection last went to another window.
+    private var selectionChangedAt = Date.distantPast
 
     /// - Parameter direct: the shortcut opens the app itself, rather than a launcher to pick one in.
-    private func noteLaunch(direct: Bool = false) {
-        launchTarget = workedOnDisplay().map { display in
-            (display, Date(), SpacesBridge.shared.shownSpaceByDisplay,
-             LaunchFocus.Launch(selectedID: model.selectedID, steeringTo: WindowFocuser.pendingTargetID,
-                                isDirect: direct))
-        }
+    @discardableResult
+    func noteLaunch(direct: Bool = false) -> Int {
+        undoScroll()
+        picks += 1
+        // The app may be open on another desktop, and going there is what was asked for. A launcher only
+        // opens for now.
+        // macOS makes its move right after the close, well before anything is picked.
+        holdSpace = direct ? nil : holdSpace.map { ($0.id, min($0.until, Date().addingTimeInterval(0.5))) }
+        // On the way to a desktop, that is where the user will be.
+        let focusing = model.windows.first { $0.id == WindowFocuser.pendingTargetID }?.spaceID
+        let heading = LaunchPlacement.heading(SpaceSwitcher.destination, requested: requestedSpace,
+                                              sinceRequest: Date().timeIntervalSince(lastSpaceRequest), focusing: focusing,
+                                              selected: model.selectedWindow?.spaceID,
+                                              isPointed: pointerOnlyMonitor.map { $0.selectedID == model.selectedID } ?? false)
+        let headingScreen = heading.flatMap(SpacesBridge.shared.screen(ofSpace:))
+        let shown = LaunchPlacement.shown(SpacesBridge.shared.shownSpaceByDisplay, headingTo: heading,
+                                          on: headingScreen.flatMap(SpacesBridge.displayUUID(of:)))
+        return pendingLaunches.add(
+            display: headingScreen.flatMap(Monitors.displayID(of:)) ?? workedOnDisplay(), at: Date(), shown: shown,
+            focus: LaunchFocus.Launch(selectedID: model.selectedID, steeringTo: WindowFocuser.pendingTargetID, isDirect: direct),
+            picks: picks + spaceRequest)
     }
 
     /// Gives a launched window the keyboard and the selection. It is fronted at once and selected
@@ -2823,7 +3776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func look() {
             let now = Date()
             // A window that never makes it into the queue (a splash screen, say) is let go.
-            guard now.timeIntervalSince(arrived) < 5, launchTarget == nil else { return }
+            guard now.timeIntervalSince(arrived) < 5, !pendingLaunches.isWaitingOnLauncher else { return }
             let step = LaunchFocus.step(.init(
                 windowID: window.id, windowPID: window.pid,
                 isNewProcess: launchDate.map { $0 >= launchedAt } ?? false,
@@ -2843,10 +3796,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Diagnostics.note("bring up launched \(window.appName) id=\(window.id)")
                     model.select(id: listed.id, announce: false)
                     focus(listed)
+                    // Our own doing, not the user going elsewhere while another is waited for.
+                    pendingLaunches.broughtUp(listed.id, picks: picks + spaceRequest)
                     return
                 }
                 if !fronted {
                     fronted = true
+                    // A focus asked for before would be checked up on and take the keyboard back.
+                    if let steering = WindowFocuser.pendingTargetID, steering != window.id { WindowFocuser.cancel() }
                     WindowFocuser.bringToFront(pid: window.pid, windowID: window.id)
                     enumerator?.refresh()
                 }
@@ -2862,7 +3819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// away, before it has been drawn for long where macOS put it. If it cannot be read yet, the
     /// enumeration's arrival path tries again.
     private func launchedWindowCreated(_ element: AXUIElement, id: CGWindowID, pid: pid_t) {
-        guard launchTarget != nil, pid != getpid() else { return }
+        guard pendingLaunches.isAwaiting(at: Date()), pid != getpid() else { return }
         let app = NSRunningApplication(processIdentifier: pid)
         let window = ManagedWindow(id: id, element: element, pid: pid,
                                    appName: app?.localizedName ?? "pid \(pid)",
@@ -2874,12 +3831,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func placeLaunched(_ arrived: [ManagedWindow], attempt: Int = 0, early: Bool = false) {
-        guard let target = launchTarget else { return }
-        guard Date().timeIntervalSince(target.at) < 20 else {
-            launchTarget = nil
+        for window in arrived where !window.isMinimized { placeLaunched(window, attempt: attempt, early: early) }
+    }
+
+    private func placeLaunched(_ arrival: ManagedWindow, attempt: Int, early: Bool) {
+        guard pendingLaunches.isAwaiting(at: Date()) else { return }
+        var window = arrival
+        guard let target = pendingLaunches.match(.init(
+            windowID: window.id, appStarted: NSRunningApplication(processIdentifier: window.pid)?.launchDate,
+            selectedID: model.selectedID, selectionChangedAt: selectionChangedAt, picks: picks + spaceRequest, now: Date()))
+        else {
+            Diagnostics.note("window \(window.id) of \(window.appName) is not a launch's; left where it is")
             return
         }
-        guard var window = arrived.first(where: { !$0.isMinimized }) else { return }
         window.element = window.element ?? WindowSpaceMover.element(for: window)
         guard window.element != nil,
               let frame = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id),
@@ -2894,11 +3858,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.placeLaunched([window], attempt: 1)
                 }
             } else {
-                launchTarget = nil
+                pendingLaunches.remove(target.id)
             }
             return
         }
-        launchTarget = nil
+        pendingLaunches.opened(window.id, pid: window.pid, for: target)
         // Read before the move: once on the target display the window is on its desktop instead.
         let opened = SpacesBridge.shared.allSpaces(forWindow: window.id).first.flatMap { space in
             SpacesBridge.displayUUID(of: source).map { LaunchPlacement.Opened(display: $0, space: space) }
@@ -2938,21 +3902,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// all on hidden desktops makes macOS go to one of them, which nobody asked for; the slide is
     /// let finish first, then each display is switched back, and the launched window gets the
     /// keyboard again, since switching a desktop hands it to that monitor.
-    private func restoreDesktops(_ restore: [String: UInt64], keeping window: ManagedWindow, waited: Int = 0) {
+    private func restoreDesktops(_ restore: [String: UInt64], keeping window: ManagedWindow, waited: Int = 0,
+                                 since start: (request: Int, selected: CGWindowID?)? = nil) {
+        let start = start ?? (spaceRequest, model.selectedID)
         let shown = SpacesBridge.shared.shownSpaceByDisplay
         let sliding = restore.contains { display, space in shown[display] == space }
         // The slide only shows once it is over; switching mid-slide can be lost.
         if sliding, waited < 8 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.restoreDesktops(restore, keeping: window, waited: waited + 1)
+                self?.restoreDesktops(restore, keeping: window, waited: waited + 1, since: start)
             }
             return
         }
         let desktops = SpacesBridge.shared.userSpaceIDs
+        // It all takes a second or so, and the user may be off somewhere else before it is over.
+        let isWanted = { [weak self] in
+            guard let self, self.spaceRequest == start.request, self.model.aimingID == nil else { return false }
+            guard let selected = self.model.selectedWindow, selected.id != start.selected else { return true }
+            // Putting a desktop back hands the keyboard to a window there, which is not the user leaving.
+            return selected.pid == window.pid || selected.spaceID.map(restore.values.contains) == true
+        }
         var delay = 0.0
         for (display, space) in restore.sorted(by: { $0.key < $1.key }) where shown[display] != space {
             guard let index = desktops.firstIndex(of: space) else { continue }
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard isWanted() else { return }
                 Diagnostics.note("launch slid \(display) to \(shown[display].map(String.init) ?? "?"), "
                                  + "putting back desktop \(index + 1)")
                 if !SpaceSwitcher.sendSystemShortcut(index: index + 1, toSpace: space) {
@@ -2963,6 +3937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard delay > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.25) {
+            guard isWanted() else { return }
             WindowFocuser.bringToFront(pid: window.pid, windowID: window.id)
         }
     }
@@ -2973,9 +3948,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func focusMonitor(_ number: Int?, step: Int = 1) {
         guard store.prefs.multiMonitorMode else { return }
         let screens = Monitors.orderedScreens
-        // Landing on an empty monitor only moves the pointer, so until the selection changes
-        // "next" goes on from there, or it would land there again.
-        let selectedID = model.selectedID
         let currentDisplay = workedOnDisplay()
         let current = screens.firstIndex { Monitors.displayID(of: $0) == currentDisplay } ?? 0
         let targetIndex: Int
@@ -2990,14 +3962,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             targetIndex = index
         }
         pointerOnlyMonitor = nil
+        holdSpace = nil
         let target = screens[targetIndex]
         guard let display = Monitors.displayID(of: target) else { return }
         if display != currentDisplay { markMonitor(target) }
 
         let onShow = WindowTiler.onScreenWindowIDs()
-        let windows = model.windows.filter {
-            !$0.isMinimized && onShow.contains($0.id) && model.monitorID(of: $0) == display
-        }
+        // A window of the desktop being left would turn the slide back.
+        let heading = SpaceSwitcher.destination.flatMap { SpacesBridge.shared.screen(ofSpace: $0) == target ? $0 : nil }
+        let windows = MonitorPlanner.staying(model.windows.filter {
+            !$0.isMinimized && model.monitorID(of: $0) == display
+        }, headingTo: heading, onShow: onShow)
         // Front to back, so the window last on top there is the one landed on.
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                               kCGNullWindowID) as? [[String: Any]] ?? []
@@ -3010,9 +3985,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         Diagnostics.note("monitor \(targetIndex + 1): nothing on show, pointer to \(target.localizedName)")
+        endScroll(isShown: true, focusesSelected: false)
+        enumerator?.endMonitorHold()
+        WindowFocuser.cancel()
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         CGWarpMouseCursorPosition(MonitorPlanner.warpPoint(for: target.frame, primaryHeight: primaryHeight))
-        pointerOnlyMonitor = (display, selectedID)
+        // Only the pointer moved, so until the selection changes "next" goes on from there, or it
+        // would land there again.
+        pointerOnlyMonitor = (display, model.selectedID)
     }
 
     /// Lights up the edges of the monitor the work just moved over to.
@@ -3030,15 +4010,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Goes to the empty workspace nearest the one in view on this monitor, the way `⌥N` goes to
     /// workspace N. WindowQueue does not make desktops, so with none empty it says so instead.
     private func goToEmptySpace() {
-        guard let current = SpacesBridge.shared.currentSpaceID else { return }
+        let monitor = workedOnDisplay()
+        guard let current = model.monitors.first(where: { $0.id == monitor })?.shownSpaceID
+                ?? model.currentSpaceID ?? SpacesBridge.shared.currentSpaceID else { return }
         let onThisDisplay = Set(SpacesBridge.shared.spacesSharingDisplay(with: current))
         let candidates = model.spaceOrder.filter { onThisDisplay.contains($0) }
-        guard let empty = model.nearestEmptySpace(to: current, among: candidates) else {
+        // On the way to another desktop, that is the one to measure from.
+        let origin = SpaceSwitcher.destination.flatMap { onThisDisplay.contains($0) ? $0 : nil } ?? current
+        guard let empty = model.nearestEmptySpace(to: origin, among: candidates) else {
             toast?.showCentred(title: "No empty workspace",
                                subtitle: "Every workspace on this monitor has windows; Mission Control adds more")
             return
         }
-        guard empty != current, let index = model.workspaceNumber(ofSpace: empty) else {
+        guard empty != origin, let index = model.workspaceNumber(ofSpace: empty) else {
             toast?.showCentred(title: "This workspace is empty", subtitle: "WindowQueue")
             return
         }
@@ -3050,7 +4034,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// view on this monitor, and goes there with it, as `⌥⇧N` does for workspace N.
     private func moveToEmptySpace() {
         let windows = model.aimingID != nil ? model.aimedWindows : model.selectedWindow.map { [$0] } ?? []
-        guard !windows.isEmpty, let current = SpacesBridge.shared.currentSpaceID else { return }
+        guard !windows.isEmpty, let current = windows[0].spaceID.flatMap(SpacesBridge.shared.spaceOnShow(onDisplayOf:))
+                ?? model.currentSpaceID ?? SpacesBridge.shared.currentSpaceID else { return }
         let onThisDisplay = Set(SpacesBridge.shared.spacesSharingDisplay(with: current))
         let candidates = model.spaceOrder.filter { onThisDisplay.contains($0) }
         // The workspace being left is no destination, even when the windows leaving are all it has.
@@ -3070,19 +4055,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Changes workspace using the configured strategy, falling back through the others.
     private func switchToSpace(_ index: Int) {
         let target = SpacesBridge.shared.userSpaceID(atIndex: index)
+        let travel = self.travel
         lastSpaceRequest = Date()
-        // A newer request, even for the desktop already on show, retires the retries of an older one.
-        spaceRequest &+= 1
-        // A workspace already on show — on another monitor, each having its own desktops — needs
-        // no switch, and none of the ways below does anything visible for it. Going there means
-        // moving over to that monitor.
-        if let target, SpacesBridge.shared.isShowing(target) {
-            goToShownSpace(target, index: index)
-            return
-        }
-        // What the target's own monitor shows: with several, the strip's display says nothing
-        // about whether the switch happened.
-        let origin = target.flatMap { SpacesBridge.shared.spaceOnShow(onDisplayOf: $0) }
+        holdSpace = nil
         // Desktops are known and this one is not among them: the system shortcut below would only
         // hand ⌃N to the frontmost app (Mission Control's own shortcuts are off out of the box).
         let known = SpacesBridge.shared.userSpaceIDs.count
@@ -3091,6 +4066,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                subtitle: known == 1 ? "There is 1 workspace" : "There are \(known) workspaces")
             return
         }
+        // A newer request, even for the desktop already on show, retires the retries of an older one.
+        spaceRequest &+= 1
+        requestedSpace = target
+        if let target { leaves(for: target) }
+        // A focus just made looks once more whether it held, and would bring its window back. So
+        // would one still waiting for the wheel to rest.
+        endScroll(isShown: target.map { travel.isThere($0, isShowing: SpacesBridge.shared.isShowing($0)) } ?? false,
+                  focusesSelected: store.prefs.spaceSwitchMethod == .focusWindow)
+        enumerator?.endMonitorHold()
+        WindowFocuser.cancel()
+        // A workspace already on show — on another monitor, each having its own desktops — needs
+        // no switch, and none of the ways below does anything visible for it. Going there means
+        // moving over to that monitor.
+        if let target, travel.isThere(target, isShowing: SpacesBridge.shared.isShowing(target)) {
+            goToShownSpace(target, index: index)
+            return
+        }
+        // What the target's own monitor shows: with several, the strip's display says nothing
+        // about whether the switch happened.
+        let shown = target.flatMap { SpacesBridge.shared.spaceOnShow(onDisplayOf: $0) }
+        let origin = shown == travel.shown ? travel.origin : shown
         switch store.prefs.spaceSwitchMethod {
         case .focusWindow:
             if focusWindow(onSpaceIndex: index) { break }
@@ -3136,6 +4132,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Diagnostics.note("workspace \(index): went to \(current.map(String.init) ?? "none") instead; leaving it")
                 return
             }
+            guard SpaceSwitcher.isWorthRetrying(to: target, from: origin, current: current, headed: self.headedSpace) else {
+                Diagnostics.note("workspace \(index): the user has set out for \(self.headedSpace.map(String.init) ?? "none") since; leaving it")
+                return
+            }
             guard attempt < 2 else {
                 Diagnostics.note("workspace \(index): could not switch")
                 return
@@ -3158,9 +4158,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastSpaceRequest = Date.distantPast
     /// Counts workspace requests, so a retry left over from an earlier one stands down.
     private var spaceRequest = 0
+    /// Where the latest of them goes.
+    private var requestedSpace: UInt64?
+    /// The switch last set off, by a shortcut or by going to a window, which may still be sliding.
+    private var travel: SpaceTravel {
+        let destination = SpaceSwitcher.destination
+        let requested = destination ?? requestedSpace
+        return SpaceTravel(requested: requested,
+                           sinceRequest: destination == nil ? Date().timeIntervalSince(lastSpaceRequest) : 0,
+                           shown: requested.flatMap { SpacesBridge.shared.spaceOnShow(onDisplayOf: $0) })
+    }
     /// The workspace to stay on: emptied by closing its last window, and left only when the user
     /// says so.
-    private var holdSpace: (id: UInt64, until: Date)?
+    var holdSpace: (id: UInt64, until: Date)?
 
     /// Moves focus to a workspace that is already on show, on whichever monitor shows it: to the
     /// window on top there, or — with none — the pointer to the middle of that screen.
@@ -3168,6 +4178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let windows = model.windows.filter { $0.spaceID == space && !$0.isMinimized }
         let frontPID = RunningApps.frontmostPID
         if let selected = model.selectedWindow, selected.spaceID == space, selected.pid == frontPID {
+            pointerOnlyMonitor = nil
             Diagnostics.note("workspace \(index): already there")
             return
         }
@@ -3175,6 +4186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            Monitors.displayID(of: screen) != workedOnDisplay() {
             markMonitor(screen)
         }
+        pointerOnlyMonitor = nil
         // Front to back, so the window last on top there is the one landed on.
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                               kCGNullWindowID) as? [[String: Any]] ?? []
@@ -3192,6 +4204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Diagnostics.note("workspace \(index): on show and empty, pointer to \(screen.localizedName)")
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         CGWarpMouseCursorPosition(CGPoint(x: screen.frame.midX, y: primaryHeight - screen.frame.midY))
+        pointerOnlyMonitor = Monitors.displayID(of: screen).map { ($0, model.selectedID) }
     }
 
     /// Activating a window that already lives on a workspace makes macOS animate over to it.
@@ -3256,7 +4269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let windows = words.dropFirst().compactMap { CGWindowID($0) }
                 .compactMap { id in model.windows.first { $0.id == id } }
             guard let layout = TileLayout.options(for: windows.count).first(where: { $0.kind == "Columns" }) else { return }
-            placeTiling(windows, layout: layout)
+            placeTiling(windows, layout: layout, on: nil)
         case "mark":
             // `mark <id> <colour|none> [name…]`: colours and names a window as the menu would.
             guard words.count >= 3, let id = CGWindowID(words[1]) else { return }
@@ -3361,7 +4374,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             settingsWindow = SettingsWindowController(
                 store: store,
-                failures: { [weak self] in self?.hotkeys.failures.map(\.action) ?? [] },
+                commands: commandStore,
+                failures: hotkeys.failures,
                 spacesAvailable: SpacesBridge.shared.isAvailable,
                 showTour: { [weak self] in self?.showTour() },
                 checkForUpdates: { [weak self] in self?.checkForUpdates() }
@@ -3440,7 +4454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The newer release found, with the way to download it.
     @objc private func showUpdate() {
         guard let release = updates.available else { return }
-        if updateWindow?.window.isVisible != true {
+        if UpdateWindowController.isOutdated(shown: updateWindow?.version,
+                                             isVisible: updateWindow?.window.isVisible == true,
+                                             available: release.version, isBusy: updater.isBusy) {
+            updateWindow?.window.close()
             updateWindow = UpdateWindowController(release: release, updater: updater)
         }
         updateWindow?.present()
@@ -3458,7 +4475,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The shortcuts are live only once they can work, and not while the tour is trying them out.
     private func syncHotkeys(_ prefs: Preferences? = nil) {
         hotkeys.isSuspended = !accessGranted || tourHasKeyboard || SecureInputKeyRouter.shared.isActive
-        hotkeys.apply(prefs ?? store.prefs)
+            || ShortcutRecording.shared.isActive
+        hotkeys.apply(prefs ?? store.prefs, commands: commandStore.commands)
     }
 
     /// Sorting by hand also re-arms automatic sorting, which a manual reorder had switched off.
@@ -3508,7 +4526,16 @@ extension AppDelegate: TiledResizeHost {
     }
 
     func frame(of id: CGWindowID) -> NSRect? {
-        model.windows.first(where: { $0.id == id }).flatMap { WindowTiler.frame(of: $0) }
+        guard let window = model.windows.first(where: { $0.id == id }), !lateNudges.isStuck(window.pid) else { return nil }
+        return WindowTiler.frame(of: window)
+    }
+
+    func isInMacOSFullscreen(_ id: CGWindowID) -> Bool { ScreenEdgeGuard.isInFullscreen(id) || hasFullscreenShape(id) }
+
+    /// The frame can get there before the window has its own space.
+    private func hasFullscreenShape(_ id: CGWindowID) -> Bool {
+        guard let frame = WindowTiler.serverFrame(of: id), let screen = Monitors.screen(containing: frame) else { return false }
+        return ScreenEdgeGuard.coversScreen(frame, of: screen, prefs: store.prefs)
     }
 
     func placedFrame(of id: CGWindowID) -> NSRect? { WindowTiler.placedFrame(of: id) }
@@ -3518,7 +4545,20 @@ extension AppDelegate: TiledResizeHost {
     func nudge(_ id: CGWindowID, to frame: NSRect) -> NSRect? {
         guard var window = model.windows.first(where: { $0.id == id }) else { return nil }
         window.element = window.element ?? WindowSpaceMover.element(for: window)
-        return WindowTiler.nudge(window, to: frame)
+        WindowTiler.expect(id, at: frame)
+        var isLate = false
+        defer { isLate = true }
+        return lateNudges.nudge(id, of: window.pid, to: frame) { [weak self] frame in
+            if isLate {
+                // Placed otherwise in the meantime, or out of its layout.
+                guard let self, WindowTiler.placedFrame(of: id) == frame, self.model.tiledGroup(of: id) != nil
+                else { return (nil, true) }
+                self.resizeTracker.placedLate(id)
+            } else if AnswerCheck.question(window.pid) == .cannotComplete {
+                return (nil, false)
+            }
+            return (WindowTiler.nudge(window, to: frame), true)
+        }
     }
 
     func breakTiling(groupID: Int) {
@@ -3528,6 +4568,9 @@ extension AppDelegate: TiledResizeHost {
 
     var isMouseDown: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
     var mouseReleasedAt: Date { lastMouseUp }
+    var mousePressedAt: NSPoint? {
+        WindowTiler.lastPress.map { NSPoint(x: $0.x, y: (NSScreen.screens.first?.frame.height ?? 0) - $0.y) }
+    }
     var now: Date { Date() }
 
     func after(_ delay: TimeInterval, _ block: @escaping () -> Void) {

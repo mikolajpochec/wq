@@ -35,9 +35,103 @@ final class FocusFollowsMouse {
     private func pointerMoved() {
         pending?.cancel()
         guard store.prefs.focusFollowsMouse else { return }
-        let item = DispatchWorkItem { [weak self] in self?.focusWindowUnderPointer() }
+        let selected = model.selectedID
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, Self.isCurrent(selectedThen: selected, now: self.model.selectedID) else { return }
+            self.focusWindowUnderPointer()
+        }
         pending = item
         DispatchQueue.main.asyncAfter(deadline: .now() + store.prefs.focusFollowsMouseDelay, execute: item)
+    }
+
+    /// Whether coming to rest still says where the user wants to be.
+    /// - Parameters:
+    ///   - then: the selection when the pointer last moved.
+    static func isCurrent(selectedThen then: CGWindowID?, now: CGWindowID?) -> Bool { then == now }
+
+    /// What to do about a hovered window that was selected and asked to take the keyboard.
+    enum Unlanded { case leave, raise, followFront }
+
+    /// - Parameters:
+    ///   - canRaise: nothing else has been given the keyboard since, such as the aiming mode.
+    ///   - isAppInFront: its app, or the one before it, has the keyboard.
+    ///   - hasLanded: asks the app, which can be slow.
+    ///   - isStillMeant: the pointer is still on it. Slow to ask as well.
+    static func afterHover(isNewerRequest: Bool, canRaise: Bool, isAppInFront: Bool, isStillSelected: Bool,
+                           hasLanded: () -> Bool?, isStillMeant: () -> Bool) -> Unlanded {
+        guard !isNewerRequest, isAppInFront else { return .leave }
+        // The keyboard may never have come along, and no notice will say so. Following the front asks
+        // the app itself, out of the way.
+        let otherwise: Unlanded = isStillSelected ? .followFront : .leave
+        guard canRaise else { return otherwise }
+        guard hasLanded() == false else { return .leave }
+        return isStillMeant() ? .raise : otherwise
+    }
+
+    /// Whether a focus still being checked up on is to be called off for the window hovered. One on
+    /// its way to that very window is not.
+    static func callsOff(pending: CGWindowID?, hovering id: CGWindowID) -> Bool {
+        pending.map { $0 != id } ?? false
+    }
+
+    /// What an app answers when asked which of its windows has the keyboard.
+    enum KeyWindow: Equatable {
+        case none
+        /// Nil for one without a window number.
+        case window(CGWindowID?)
+        /// It did not answer in time.
+        case unknown
+    }
+
+    /// Whether Spotlight, Raycast or Alfred is being typed into. Their panels take the keyboard while
+    /// another app stays in front, so nothing else tells. Only one with a panel up is asked.
+    static func launcherHasKeyboard(in list: [[String: Any]], bundleID: (pid_t) -> String?,
+                                    keyWindow: (pid_t) -> KeyWindow) -> Bool {
+        var panels: [pid_t: Set<CGWindowID>] = [:]
+        for info in list {
+            guard (info[kCGWindowLayer as String] as? Int ?? 0) > 0,
+                  info[kCGWindowAlpha as String] as? Double ?? 1 > 0,
+                  let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  // Not its icon in the menu bar.
+                  bounds.width >= 200, bounds.height >= 40
+            else { continue }
+            panels[pid, default: []].insert(id)
+        }
+        return panels.contains { pid, ids in
+            guard let app = bundleID(pid), LauncherApp.bundleIDs.contains(app) else { return false }
+            switch keyWindow(pid) {
+            case .none: return false
+            case .window(let id): return id.map(ids.contains) ?? true
+            case .unknown: return true
+            }
+        }
+    }
+
+    static func launcherHasKeyboard() -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                              kCGNullWindowID) as? [[String: Any]] ?? []
+        return launcherHasKeyboard(in: list,
+                                   bundleID: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
+                                   keyWindow: keyWindow(of:))
+    }
+
+    private static func keyWindow(of pid: pid_t) -> KeyWindow {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(AXPrivate.application(pid), kAXFocusedWindowAttribute as CFString, &value) {
+        case .success:
+            guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return .none }
+            return .window(AXPrivate.windowID(of: value as! AXUIElement))
+        case .noValue: return .none
+        default: return .unknown
+        }
+    }
+
+    /// Whether a modifier key is held, which means a shortcut or a drag is under way.
+    static func isHoldingModifier(_ flags: NSEvent.ModifierFlags) -> Bool {
+        !flags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock).isEmpty
     }
 
     private func focusWindowUnderPointer() {
@@ -45,7 +139,7 @@ final class FocusFollowsMouse {
         guard store.prefs.focusFollowsMouse,
               !isSuspended(),
               NSEvent.pressedMouseButtons == 0,
-              NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+              !Self.isHoldingModifier(NSEvent.modifierFlags)
         else { return }
 
         let known = Set(model.windows.map(\.id))
@@ -57,6 +151,8 @@ final class FocusFollowsMouse {
 
         let frontmost = RunningApps.frontmostPID
         guard !(window.id == model.selectedID && window.pid == frontmost) else { return }
+        // Asked last, as it can take a round trip to the launcher.
+        guard !Self.launcherHasKeyboard() else { return }
 
         Diagnostics.note("hover focus \(window.appName) id=\(window.id)")
         model.select(id: window.id, announce: false)

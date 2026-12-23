@@ -50,7 +50,8 @@ final class TilePreviewOverlay {
     private final class PreviewView: NSView {
         override func draw(_ dirtyRect: NSRect) {
             let inset = bounds.insetBy(dx: 2, dy: 2)
-            let path = NSBezierPath(roundedRect: inset, xRadius: 10, yRadius: 10)
+            let path = NSBezierPath(roundedRect: inset, xRadius: WindowBorderController.windowCorner,
+                                    yRadius: WindowBorderController.windowCorner)
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
             path.fill()
             NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()

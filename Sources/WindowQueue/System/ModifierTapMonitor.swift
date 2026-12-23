@@ -45,8 +45,8 @@ final class ModifierTapMonitor {
             self?.handle($0)
         }) { monitors.append(monitor) }
 
-        if includingOtherApps, let monitor = NSEvent.addGlobalMonitorForEvents(matching: interruptions, handler: { [weak self] _ in
-            self?.cancel()
+        if includingOtherApps, let monitor = NSEvent.addGlobalMonitorForEvents(matching: interruptions, handler: { [weak self] in
+            self?.interrupt(with: $0)
         }) { monitors.append(monitor) }
 
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: flags, handler: { [weak self] event in
@@ -55,7 +55,7 @@ final class ModifierTapMonitor {
         }) { monitors.append(monitor) }
 
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: interruptions, handler: { [weak self] event in
-            self?.cancel()
+            self?.interrupt(with: event)
             return event
         }) { monitors.append(monitor) }
     }
@@ -65,10 +65,28 @@ final class ModifierTapMonitor {
         monitors = []
     }
 
+    /// Whether an event during the press means it is no tap. A trackpad goes on scrolling by itself
+    /// for a while after the fingers have left it, which is nothing the user is doing.
+    static func interrupts(_ type: NSEvent.EventType, momentum: NSEvent.Phase) -> Bool {
+        type != .scrollWheel || momentum.isEmpty
+    }
+
+    private func interrupt(with event: NSEvent) {
+        // Only scroll events have a momentum phase; asking another kind for it raises.
+        let momentum = event.type == .scrollWheel ? event.momentumPhase : []
+        if Self.interrupts(event.type, momentum: momentum) { cancel() }
+    }
+
     /// Abandons a tap in progress. Called when a shortcut fires, because Carbon swallows the key
     /// event that would otherwise have interrupted it.
     func cancel() {
         invalidated = true
+    }
+
+    /// The same for a key that was pressed at that time, which can be before super went down.
+    func cancel(keyAt time: Date) {
+        if let pressedAt, time < pressedAt { return }
+        cancel()
     }
 
     private func handle(_ event: NSEvent) {
@@ -83,8 +101,15 @@ final class ModifierTapMonitor {
         let flags = rawFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         let previous = lastFlags
         lastFlags = flags
-        if previous.isEmpty { climbing = true }
-        if !flags.isSubset(of: modifiers) || !previous.isSubset(of: flags) { climbing = false }
+        // A change is one key. One that both lets go and presses means a release was never seen, as
+        // when the login window had the keyboard.
+        let missedRelease = !previous.isSubset(of: flags) && !flags.isSubset(of: previous)
+        if previous.isEmpty || missedRelease {
+            climbing = true
+            armed = false
+            invalidated = false
+        }
+        if !flags.isSubset(of: modifiers) || !missedRelease && !previous.isSubset(of: flags) { climbing = false }
 
         if flags.isEmpty {
             let held = pressedAt.map { now.timeIntervalSince($0) } ?? .greatestFiniteMagnitude

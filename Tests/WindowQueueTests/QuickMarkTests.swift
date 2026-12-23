@@ -35,6 +35,40 @@ final class QuickMarkTests: XCTestCase {
         XCTAssertEqual(mark.target(in: windows, recent: [], current: 4), .window(1))
     }
 
+    private func emptyStore(_ name: String) -> QuickMarkStore {
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return QuickMarkStore(defaults: defaults)
+    }
+
+    func testAMarkFollowsItsWindowToAnotherTab() {
+        let store = emptyStore("QuickMarkTests.tab")
+        store.set(QuickMark(kind: .window, window: window(7, app: "A", title: "one")), keyCode: 18)
+        store.renamed(7, to: 9)
+        let windows = [window(1, app: "A"), window(9, app: "A", title: "two")]
+        XCTAssertEqual(store.marks[18]?.target(in: windows, recent: [1], current: nil), .window(9))
+    }
+
+    func testAMarkRemembersTheTitleItsWindowHasNow() {
+        let store = emptyStore("QuickMarkTests.title")
+        store.set(QuickMark(kind: .window, window: window(7, app: "A", title: "old page")), keyCode: 18)
+        store.refresh(from: [window(7, app: "A", title: "new page")])
+        let afterRestart = [window(1, app: "A", title: "x"), window(30, app: "A", title: "new page")]
+        XCTAssertEqual(store.marks[18]?.target(in: afterRestart, recent: [1], current: nil), .window(30))
+        // And from then on it is that window's mark again.
+        store.refresh(from: afterRestart)
+        XCTAssertEqual(store.keys(for: afterRestart[1]), [18])
+    }
+
+    func testAMarkIsNotTakenOverByAnotherAppsWindow() {
+        let store = emptyStore("QuickMarkTests.other")
+        store.set(QuickMark(kind: .window, window: window(7, app: "A", title: "page")), keyCode: 18)
+        store.refresh(from: [window(7, app: "B", title: "mail"), window(8, app: "A", title: "")])
+        XCTAssertEqual(store.marks[18]?.title, "page")
+        XCTAssertEqual(store.keys(for: window(7, app: "B", title: "mail")), [])
+    }
+
     func testMarksPersist() {
         let defaults = UserDefaults(suiteName: "QuickMarkTests")!
         defaults.removePersistentDomain(forName: "QuickMarkTests")

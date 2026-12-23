@@ -17,6 +17,7 @@ enum SuccessorBringUp {
 
     struct Look {
         var selectedID: CGWindowID?
+        var closedID: CGWindowID
         var successorID: CGWindowID
         var successorPID: pid_t
         /// Whether the WindowServer still shows the closed window.
@@ -28,6 +29,10 @@ enum SuccessorBringUp {
         var frontmostPID: pid_t?
         /// The frontmost app's focused window.
         var frontFocusedID: CGWindowID?
+        /// The user has asked for another desktop since.
+        var userLeft = false
+        /// The window only went into or out of macOS fullscreen.
+        var isFullscreen = false
     }
 
     /// How long after the window is gone macOS gets to hand focus somewhere itself.
@@ -36,7 +41,8 @@ enum SuccessorBringUp {
     static let timeout: TimeInterval = 3
 
     static func step(_ look: Look) -> Step {
-        guard look.selectedID == look.successorID else { return .standDown }
+        guard !look.userLeft, !look.isFullscreen else { return .standDown }
+        guard look.selectedID == look.successorID || look.selectedID == look.closedID else { return .standDown }
         if look.frontmostPID == look.successorPID, look.frontFocusedID == look.successorID { return .standDown }
         guard let sinceGone = look.sinceGone, !look.closedOnScreen else {
             return look.elapsed >= timeout ? .standDown : .wait

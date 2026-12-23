@@ -131,4 +131,16 @@ final class WindowSizeLimitsTests: XCTestCase {
         XCTAssertEqual(limits.max, CGSize(width: CGFloat.infinity, height: 700))
         XCTAssertEqual(limits.learning(asked: CGSize(width: 601, height: 699), landed: CGSize(width: 600, height: 700)), limits)
     }
+
+    /// Eight rows on a low screen, some of which need more than the whole of it. Every window stays
+    /// in sight, those that need nothing in particular too.
+    func testNoWindowVanishesWhenOthersNeedMoreThanThereIs() {
+        let needs: [CGFloat] = [390, 0, 0, 193, 150, 835, 0, 150]
+        let parts = TileSolver.share(469, ranges: needs.map { $0...10_000 }, weights: needs.map { _ in 1 })
+        XCTAssertEqual(parts.reduce(0, +), 469, accuracy: 0.01)
+        let even = 469.0 / 8
+        for part in parts { XCTAssertGreaterThanOrEqual(part, even * 0.6 - 0.01) }
+        XCTAssertEqual(parts.max(), parts[5], "the one that needs the most still gets the most")
+        XCTAssertGreaterThan(parts[0], parts[3])
+    }
 }

@@ -25,8 +25,9 @@ enum SettingsTab: String, CaseIterable {
 /// One tab of the settings.
 struct SettingsView: View {
     @ObservedObject var store: PreferencesStore
+    let commands: CustomCommandStore
     let tab: SettingsTab
-    let hotkeyFailures: [HotkeyAction]
+    @ObservedObject var failures: HotkeyManager.Failures
     let spacesAvailable: Bool
     var showTour: () -> Void = {}
     var checkForUpdates: () -> Void = {}
@@ -34,6 +35,9 @@ struct SettingsView: View {
     /// Set before the views are made to draw the Advanced sections open (offscreen renders).
     static var opensAdvanced = false
 
+    @State private var asksToReset = false
+    /// As the system has it; read again on coming back from System Settings.
+    @State private var loginItem = LoginItem.state
     @State private var showsAdvanced = SettingsView.opensAdvanced
     @State private var newAimAction: HotkeyAction = .toggleRecording
     /// The custom launcher command being typed, or nil while it is only shown.
@@ -131,7 +135,7 @@ struct SettingsView: View {
                     if let note = loginItemNote {
                         HStack(spacing: 8) {
                             caption(note)
-                            if LoginItem.state == .needsApproval {
+                            if loginItem == .needsApproval {
                                 Button("Open Login Items") { LoginItem.openSystemSettings() }
                                     .controlSize(.small)
                             }
@@ -151,6 +155,13 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            loginItem = LoginItem.state
+        }
+        .onChange(of: store.prefs.launchAtLogin) {
+            // Applied by the app right after the setting changes.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { loginItem = LoginItem.state }
+        }
     }
 
     // MARK: - Queue
@@ -423,9 +434,9 @@ struct SettingsView: View {
 
 
     private var loginItemNote: String? {
-        switch LoginItem.state {
+        switch loginItem {
         case .notInstalled:
-            return "Available once WindowQueue is in the Applications folder (make install)."
+            return "Available once WindowQueue is in the Applications folder."
         case .needsApproval:
             return "Waiting for approval in the system's login item settings."
         case .enabled, .disabled:
@@ -453,14 +464,25 @@ struct SettingsView: View {
                 }
                 .frame(width: 300)
                 Spacer()
-                Button("Reset all") { store.resetBindingsToDefaults() }
+                Button("Reset all") { asksToReset = true }
+                    .confirmationDialog("Reset every shortcut to its default?", isPresented: $asksToReset) {
+                        Button("Reset", role: .destructive) { store.resetBindingsToDefaults() }
+                    } message: {
+                        Text("Shortcuts you have changed are lost.")
+                    }
             }
-            Text("Changing the super key regenerates every shortcut from the defaults.")
+            Text("Changing the super key changes it in every shortcut that has it.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            if !hotkeyFailures.isEmpty {
-                Text("Could not register: \(hotkeyFailures.map(\.title).joined(separator: ", ")). Another app probably owns those shortcuts.")
+            ForEach(HotkeyManager.conflicts(in: store.prefs), id: \.action) { conflict in
+                Text("“\(conflict.action.title)” has the same shortcut as “\(conflict.owner.title)” and does nothing until one of them changes.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if !failures.actions.isEmpty {
+                Text("macOS did not accept the shortcuts of \(failures.actions.map(\.title).joined(separator: ", ")). Try others.")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
@@ -475,6 +497,7 @@ struct SettingsView: View {
                     }
                     aimBindings
                     QuickMarksSection(store: store)
+                    CustomCommandsSection(commands: commands, store: store, failedCommands: failures.commands)
                 }
             }
         }
@@ -490,12 +513,12 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            ForEach(store.prefs.aimBindings.sorted { $0.key < $1.key }, id: \.key) { entry in
+            ForEach(store.prefs.aimBindings.sorted { Self.name($0.key).localizedStandardCompare(Self.name($1.key)) == .orderedAscending }, id: \.key) { entry in
                 HStack {
-                    Text(KeyCombo(keyCode: Int(entry.key) ?? 0, modifiers: 0).displayString)
+                    Text(Self.name(entry.key))
                         .frame(width: 60, alignment: .leading)
                         .font(.system(.body, design: .monospaced))
-                    Picker("", selection: Binding(
+                    Picker("What \(Self.name(entry.key)) does", selection: Binding(
                         get: { store.prefs.aimBindings[entry.key] ?? entry.value },
                         set: { store.prefs.aimBindings[entry.key] = $0 }
                     )) {
@@ -510,18 +533,19 @@ struct SettingsView: View {
                         Image(systemName: "minus.circle")
                     }
                     .buttonStyle(.borderless)
+                    .help("Remove this key")
                 }
             }
 
             HStack {
                 Text("Add a key")
-                ShortcutRecorder(combo: nil, allowsBareKey: true) { combo in
+                ShortcutRecorder(combo: nil, title: "Key to add", allowsBareKey: true) { combo in
                     // Only the key matters here: aiming mode has the keyboard to itself, so its own
                     // keys are bare ones.
                     store.prefs.aimBindings["\(combo.keyCode)"] = newAimAction
                 }
                 .frame(width: 130, height: 24)
-                Picker("", selection: $newAimAction) {
+                Picker("What it does", selection: $newAimAction) {
                     ForEach(HotkeyAction.queueActions) { action in
                         Text(action.title).tag(action)
                     }
@@ -532,6 +556,8 @@ struct SettingsView: View {
         }
     }
 
+    private static func name(_ aimKey: String) -> String { KeyCombo.keyName(for: UInt32(aimKey) ?? 0) }
+
     private func section(_ title: String, actions: [HotkeyAction]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.headline).padding(.top, 8)
@@ -539,7 +565,7 @@ struct SettingsView: View {
                 HStack {
                     Text(action.title)
                     Spacer()
-                    ShortcutRecorder(combo: store.prefs.combo(for: action)) { combo in
+                    ShortcutRecorder(combo: store.prefs.combo(for: action), title: action.title) { combo in
                         store.setCombo(combo, for: action)
                     }
                     .frame(width: 130, height: 24)
@@ -681,8 +707,8 @@ struct SettingsView: View {
                 sliderRow("Icon size", value: $store.prefs.iconSize, in: 16...48, step: 2, format: Self.points)
                 Toggle("Show workspace number", isOn: $store.prefs.showSpaceBadge)
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Show window titles under the icons", isOn: $store.prefs.showWindowLabels)
-                    caption("Tells apart several windows of the same application. The icon shrinks to make room, so the strip stays the same size.")
+                    Toggle("Show window titles on the icons", isOn: $store.prefs.showWindowLabels)
+                    caption("Tells apart several windows of the same application. The title is drawn over the foot of the icon, so the strip stays the same size.")
                 }
             }
 
@@ -802,13 +828,14 @@ final class SettingsWindowController: NSWindowController {
     /// A tab view controller in toolbar style: the tabs are the window's toolbar, and its title
     /// follows the tab: the standard macOS settings window, which a SwiftUI `TabView` in a plain
     /// window is not (on macOS 26 that draws as a blank segmented bar).
-    init(store: PreferencesStore, failures: @escaping () -> [HotkeyAction], spacesAvailable: Bool,
+    init(store: PreferencesStore, commands: CustomCommandStore, failures: HotkeyManager.Failures,
+         spacesAvailable: Bool,
          showTour: @escaping () -> Void, checkForUpdates: @escaping () -> Void = {}) {
         self.store = store
         tabs = NSTabViewController()
         tabs.tabStyle = .toolbar
         for tab in SettingsTab.allCases {
-            let view = SettingsView(store: store, tab: tab, hotkeyFailures: failures(),
+            let view = SettingsView(store: store, commands: commands, tab: tab, failures: failures,
                                     spacesAvailable: spacesAvailable, showTour: showTour,
                                     checkForUpdates: checkForUpdates)
             let hosting = NSHostingController(rootView: view)
@@ -833,16 +860,17 @@ final class SettingsWindowController: NSWindowController {
 
     /// Draws every tab of the settings window, title bar and toolbar included, into PNGs without
     /// putting it on screen. Run as `WindowQueue --render settings <dir>`.
-    static func render(store: PreferencesStore, to directory: URL) {
+    static func render(store: PreferencesStore, commands: CustomCommandStore, to directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        render(store: store, to: directory, suffix: "")
+        render(store: store, commands: commands, to: directory, suffix: "")
         SettingsView.opensAdvanced = true
-        render(store: store, to: directory, suffix: "-advanced")
+        render(store: store, commands: commands, to: directory, suffix: "-advanced")
         SettingsView.opensAdvanced = false
     }
 
-    private static func render(store: PreferencesStore, to directory: URL, suffix: String) {
-        let controller = SettingsWindowController(store: store, failures: { [] }, spacesAvailable: true, showTour: {})
+    private static func render(store: PreferencesStore, commands: CustomCommandStore, to directory: URL, suffix: String) {
+        let controller = SettingsWindowController(store: store, commands: commands, failures: HotkeyManager.Failures(),
+                                                  spacesAvailable: true, showTour: {})
         guard let window = controller.window else { return }
         // Tall enough to show a whole tab, which the real window scrolls.
         window.setContentSize(NSSize(width: size.width, height: 1500))

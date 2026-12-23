@@ -86,15 +86,38 @@ final class WindowMarks: ObservableObject {
         return ids
     }
 
+    /// The windows of each group as last seen, those of groups that may come back too.
+    private var membersBefore: [Int: Set<CGWindowID>] = [:]
+    private var wereAway: Set<Int> = []
+
     /// Keeps the group mirror in step with the model; a group that has gone loses its colour, so a
     /// later group given the same number starts uncoloured.
-    func syncGroups(_ groups: [WindowQueueModel.WindowGroup]) {
+    /// - Parameter away: groups that may yet come back.
+    func syncGroups(_ groups: [WindowQueueModel.WindowGroup], away: Set<Int> = []) {
         var map: [CGWindowID: Int] = [:]
         for group in groups { for id in group.ids { map[id] = group.id } }
+        // A number that comes back with other windows is another group.
+        for group in groups {
+            if let old = membersBefore[group.id], old.intersection(group.ids).count < 2 { groupTints[group.id] = nil }
+        }
+        // Of one with windows away, those still belong to it, whichever comes back first.
+        for group in groups {
+            let away = away.contains(group.id) || wereAway.contains(group.id)
+            membersBefore[group.id] = Set(group.ids).union(away ? membersBefore[group.id] ?? [] : [])
+        }
+        wereAway = away
         if map != groupOfWindow { groupOfWindow = map }
-        let live = Set(groups.map(\.id))
+        let live = away.union(groups.map(\.id))
         let stale = groupTints.keys.filter { !live.contains($0) }
         for id in stale { groupTints[id] = nil }
+        membersBefore = membersBefore.filter { live.contains($0.key) }
+    }
+
+    /// The window goes by another id now: a tab of it came to the front.
+    func renamed(_ old: CGWindowID, to new: CGWindowID) {
+        if let name = names.removeValue(forKey: old) { names[new] = name }
+        if let tint = windowTints.removeValue(forKey: old) { windowTints[new] = tint }
+        for (group, ids) in membersBefore where ids.contains(old) { membersBefore[group] = ids.subtracting([old]).union([new]) }
     }
 
     /// Forgets windows that have closed.

@@ -11,18 +11,28 @@ final class WindowQueueModel: ObservableObject {
     @Published var selectedID: CGWindowID?
     /// The window aiming mode is pointing at. Nil whenever the mode is off. Aiming deliberately
     /// does not touch `selectedID`: nothing is focused until the user confirms.
-    @Published var aimingID: CGWindowID?
+    @Published var aimingID: CGWindowID? {
+        didSet { noteChosenAim() }
+    }
     /// Where a multi-window aim started; the aimed windows run from here to `aimingID`.
-    @Published var aimAnchorID: CGWindowID?
+    @Published var aimAnchorID: CGWindowID? {
+        didSet { noteChosenAim() }
+    }
     /// Windows picked one by one with Shift-click, aimed at alongside the run. Need not be next to
     /// each other.
-    @Published var aimPinnedIDs: Set<CGWindowID> = []
+    @Published var aimPinnedIDs: Set<CGWindowID> = [] {
+        didSet { noteChosenAim() }
+    }
     /// The group the aim has stepped into, whose windows it then walks one by one. Outside one, a
     /// group is a single place in the strip and aiming at it aims at all of its windows.
     @Published private(set) var aimInsideGroupID: Int?
-    @Published var scope: QueueScope = .global
+    @Published var scope: QueueScope = .global {
+        didSet { seatAim() }
+    }
     /// The monitor scope also keeps to the desktop each monitor has on show.
-    @Published var monitorScopeByWorkspace = false
+    @Published var monitorScopeByWorkspace = false {
+        didSet { seatAim() }
+    }
     /// Keeps the queue grouped by workspace as windows come and go.
     @Published var autoSortByWorkspace = true
     /// Cycling and the aim come round from one end of the queue to the other; off, they stop there.
@@ -33,6 +43,7 @@ final class WindowQueueModel: ObservableObject {
             // The marker belongs to one workspace; leaving it takes the marker away, and arriving
             // on another empty one puts it back there.
             updateEmptySlot(clearingSelection: true)
+            seatAim()
         }
     }
 
@@ -65,7 +76,11 @@ final class WindowQueueModel: ObservableObject {
     /// Connected displays, numbered left to right.
     @Published var monitors: [Monitor] = []
     /// The display being worked on: the one with the keyboard focus.
-    @Published var currentMonitorID: CGDirectDisplayID?
+    @Published var currentMonitorID: CGDirectDisplayID? {
+        didSet { seatAim() }
+    }
+    /// The one of them WindowQueue has just gone to, while macOS still counts another screen as the main one.
+    @Published var heldMonitorID: CGDirectDisplayID?
     /// Multi-monitor mode: every monitor's strip shows its own queue — the scope applied to that
     /// monitor — while keyboard cycling works on the one being worked on.
     @Published var queuePerMonitor = false
@@ -78,6 +93,7 @@ final class WindowQueueModel: ObservableObject {
             // Desktops reordered in Mission Control reorder the workspaces the queue is grouped by.
             if autoSortByWorkspace { sortByWorkspace() }
             updateEmptySlot()
+            seatAim()
         }
     }
 
@@ -133,8 +149,41 @@ final class WindowQueueModel: ObservableObject {
         guard queuePerMonitor, let monitor, monitor != currentMonitorID else { return body() }
         let previous = monitorOverride
         monitorOverride = monitor
-        defer { monitorOverride = previous }
+        defer {
+            monitorOverride = previous
+            if previous == nil, isSeatDue { seatAim() }
+        }
         return body()
+    }
+
+    /// What the wheel or a click on the badge of a strip has to do before it acts.
+    enum StripVisit: Equatable {
+        /// That strip shows the queue being worked on.
+        case stay
+        /// It has a queue of its own, so its monitor becomes the one worked on.
+        case go(CGDirectDisplayID)
+        /// It is another monitor's and has no windows to act on.
+        case nothing
+    }
+
+    func visit(stripOn monitor: CGDirectDisplayID?) -> StripVisit {
+        guard queuePerMonitor, scope != .global, monitors.count > 1, let monitor else { return .stay }
+        guard monitor == currentMonitorID || !stripWindows(onMonitor: monitor).isEmpty else { return .nothing }
+        return .go(monitor)
+    }
+
+    /// Records that windows were just put on another monitor, ahead of the next reading of them.
+    func noteMoved(_ ids: [CGWindowID], toMonitor monitor: CGDirectDisplayID) {
+        guard let target = monitors.first(where: { $0.id == monitor }) else { return }
+        if let space = target.shownSpaceID, target.spaceIDs.contains(space) {
+            let strangers = windows.filter { ids.contains($0.id) && !($0.spaceID.map(target.spaceIDs.contains) ?? false) }
+            updateSpaces(Dictionary(strangers.map { ($0.id, space) }, uniquingKeysWith: { first, _ in first }))
+        } else if target.spaceIDs.isEmpty {
+            // Without desktops of its own, a monitor's windows are told by their frames.
+            var updated = windows
+            for index in updated.indices where ids.contains(updated[index].id) { updated[index].frame = target.frame }
+            if updated != windows { windows = updated }
+        }
     }
 
     /// The windows the strip on a monitor shows.
@@ -194,17 +243,109 @@ final class WindowQueueModel: ObservableObject {
         // Started from inside a group, aiming starts there too: the windows to choose between are
         // the ones on show, not the queue the group is folded into.
         aimInsideGroupID = selectedID.flatMap { group(of: $0)?.id }
+        if aimableWindows.isEmpty { aimInsideGroupID = nil }
         let aimable = aimableWindows
         let selected = selectedID.flatMap { id in aimable.first { $0.id == id }?.id }
         aimingID = selected ?? aimable.first?.id
+        closeGroupLeftOpen()
         return aimedWindow
+    }
+
+    /// Takes in changes of what is on show that belong together.
+    func changeView(_ changes: () -> Void) {
+        // One change can be part of a larger one.
+        let isPart = isChangingView
+        isChangingView = true
+        changes()
+        isChangingView = isPart
+        seatAim()
+    }
+
+    /// In between such changes there can be nothing on show, which is no reason to end an aim.
+    private var isChangingView = false
+
+    /// What the user has aimed at. The queue and the view change under an aim, and a run would then
+    /// cover other windows than it did.
+    private var chosenAim: Set<CGWindowID> = []
+    /// The queue as it was before windows went, to tell which are near one that has gone.
+    private var orderBefore: [CGWindowID] = []
+    private var isSeatingAim = false
+    /// The queue changed while that of another monitor was in view, which the aim is not on.
+    private var isSeatDue = false
+
+    private func noteChosenAim() {
+        guard !isSeatingAim else { return }
+        chosenAim = aimedIDs
+    }
+
+    /// Puts the aim back on what was aimed at, after windows closed, opened, moved or left the view.
+    /// Nothing joins it, since the next key may close it all. A group is one place on the strip, and
+    /// a window that opens in one aimed at whole does belong to it. Only when nothing of it is left
+    /// does the aim go to another window, and with none on show it ends.
+    private func seatAim() {
+        guard !isChangingView, !isSeatingAim else { return }
+        isSeatDue = monitorOverride != nil
+        guard !isSeatDue else { return }
+        // With nothing left to aim at, what was picked goes too.
+        guard let aim = aimingID else { return endAiming() }
+        isSeatingAim = true
+        defer {
+            isSeatingAim = false
+            chosenAim = aimedIDs
+            // The aim may have left the group it was in.
+            closeGroupLeftOpen()
+        }
+        if aimableWindows.isEmpty { aimInsideGroupID = nil }
+        let stops = aimableWindows.map(\.id)
+        guard !stops.isEmpty else {
+            isSeatingAim = false
+            return endAiming()
+        }
+
+        let entries = aimEntries.map { Set($0.map(\.id)) }
+        let left = entries.indices.filter { !entries[$0].isDisjoint(with: chosenAim) }
+        let kept = left.reduce(into: Set<CGWindowID>()) { $0.formUnion(entries[$1]) }
+        let now = aimedIDs
+        if !now.isEmpty, now.isSubset(of: kept), kept.intersection(chosenAim).isSubset(of: now) {
+            // What was picked and is out of view does not come back later.
+            if !aimPinnedIDs.isSubset(of: now) { aimPinnedIDs.formIntersection(now) }
+            // A group is stepped on from where it stands, and another of its windows may be first now.
+            if !stops.contains(aim), let entry = entries.first(where: { $0.contains(aim) }),
+               let stop = stops.first(where: entry.contains) { aimingID = stop }
+            return
+        }
+
+        aimAnchorID = nil
+        aimPinnedIDs = []
+        let isGone = !windows.contains { $0.id == aim }
+        let order = isGone ? orderBefore : windows.map(\.id)
+        let nearest = { (ids: [CGWindowID]) -> CGWindowID? in
+            guard let origin = order.firstIndex(of: aim) else { return ids.first }
+            return order.enumerated().filter { ids.contains($0.element) }
+                .min { abs($0.offset - origin) < abs($1.offset - origin) }?.element ?? ids.first
+        }
+        let candidates = stops.filter(kept.contains)
+        guard !candidates.isEmpty else {
+            aimingID = isGone ? nearest(stops) : stops[0]
+            return
+        }
+        if !candidates.contains(aim) { aimingID = nearest(candidates) }
+        guard left.count > 1, let first = left.first, let last = left.last,
+              let place = entries.firstIndex(where: { entry in aimingID.map(entry.contains) ?? false }) else { return }
+        // Side by side with the aim at one end it is a run again, which can grow and shrink.
+        if last - first == left.count - 1, place == first || place == last {
+            aimAnchorID = entries[place == first ? last : first].first
+        } else {
+            aimPinnedIDs = kept
+        }
     }
 
     /// Windows the aim can land on: the same ones cycling reaches, so the collapsed tile is passed
     /// over rather than stepped into.
     private var aimableWindows: [ManagedWindow] {
         if let id = aimInsideGroupID, let group = groups.first(where: { $0.id == id }) {
-            return members(of: group)
+            let visible = Set(visibleWindows.map(\.id))
+            return members(of: group).filter { visible.contains($0.id) && !isCovered($0) }
         }
         let reachable = visibleWindows.filter { !isCovered($0) }
         return reachable.filter { window in
@@ -233,7 +374,7 @@ final class WindowQueueModel: ObservableObject {
         openGroupID = group.id
         aimAnchorID = nil
         aimPinnedIDs = []
-        let members = members(of: group)
+        let members = aimableWindows
         aimingID = (lastAimStep < 0 ? members.last?.id : members.first?.id) ?? aimingID
         return true
     }
@@ -249,11 +390,12 @@ final class WindowQueueModel: ObservableObject {
     func leaveAimedGroup() -> Bool {
         guard let id = aimInsideGroupID, let group = groups.first(where: { $0.id == id }) else { return false }
         aimInsideGroupID = nil
-        // The group stays on show while the focused window is one of its own.
-        if selectedID.flatMap({ self.group(of: $0)?.id }) != group.id { openGroupID = nil }
+        closeGroupLeftOpen()
         aimAnchorID = nil
         aimPinnedIDs = []
-        aimingID = members(of: group).first?.id
+        // The group's stop, which with the queue kept to one workspace need not be its first window.
+        aimingID = aimableWindows.first { group.ids.contains($0.id) }?.id ?? aimingID
+        seatAim()
         return true
     }
 
@@ -261,25 +403,41 @@ final class WindowQueueModel: ObservableObject {
     private(set) var lastAimStep = 1
 
     func endAiming() {
-        aimingID = nil
-        aimAnchorID = nil
-        aimPinnedIDs = []
-        aimInsideGroupID = nil
+        // Setting any of these redraws every strip, changed or not.
+        if aimingID != nil { aimingID = nil }
+        if aimAnchorID != nil { aimAnchorID = nil }
+        if !aimPinnedIDs.isEmpty { aimPinnedIDs = [] }
+        if aimInsideGroupID != nil { aimInsideGroupID = nil }
+        closeGroupLeftOpen()
+    }
+
+    /// A group is open for the selected window or for the aim inside it, and closes without either.
+    private func closeGroupLeftOpen() {
+        guard let open = openGroupID, aimInsideGroupID == nil,
+              selectedID.flatMap({ group(of: $0)?.id }) != open else { return }
+        openGroupID = nil
     }
 
     /// Every window the aim covers, in queue order: the run from the anchor to the aim — or just
     /// the aimed window — plus any picked one by one.
     var aimedWindows: [ManagedWindow] {
+        // Asked for every icon on every redraw, nearly always with no aim to speak of.
+        guard aimingID != nil else { return [] }
+        return run(over: aimEntries)
+    }
+
+    /// The places of the strip the aim is on, in order.
+    private var aimEntries: [[ManagedWindow]] {
         // Inside a group the aim walks that group's own strip, so the run is measured along the
         // group's windows. Measuring it along the queue would sweep in whatever happens to sit
         // between two members, which is not on the strip the user is aiming at.
         if let id = aimInsideGroupID, let group = groups.first(where: { $0.id == id }) {
-            return run(over: members(of: group).map { [$0] })
+            return members(of: group).filter { !isCovered($0) || $0.id == aimingID }.map { [$0] }
         }
         // From the strip the run is measured along its entries, a group aimed at whole: its
         // windows need not sit next to each other in the queue, so a run over queue positions
         // would sweep in a group only partly between the ends, or miss one it spans.
-        return run(over: stripEntries)
+        return stripEntries
     }
 
     /// The visible queue as the strip shows it: one entry per window, except that a group's
@@ -353,7 +511,9 @@ final class WindowQueueModel: ObservableObject {
     /// Adds a window to what is aimed at, or takes it out again, leaving the rest as it is.
     func toggleAim(_ id: CGWindowID) {
         guard aimingID != nil, let window = visibleWindows.first(where: { $0.id == id }),
-              !isCovered(window)
+              !isCovered(window),
+              // Inside a group the aim is on that group's own strip, which other windows are not on.
+              aimInsideGroupID == nil || group(of: id)?.id == aimInsideGroupID
         else { return }
         // Everything aimed so far stays aimed, whether it came from a run or from earlier clicks.
         var picked = Set(aimedWindows.map(\.id))
@@ -380,9 +540,45 @@ final class WindowQueueModel: ObservableObject {
         aimPinnedIDs = picked
     }
 
-    /// Moves the whole aimed run one slot along the queue, keeping it together and aimed.
+    /// Moves the whole aimed run one slot along the queue, keeping it together and aimed. A
+    /// fullscreen window takes along what it covers, as it does outside aiming.
     func moveAimedGroup(by delta: Int) {
-        moveGroup(aimedWindows.map(\.id), by: delta)
+        let aimed = aimedWindows.map(\.id)
+        moveGroup(aimed.contains { $0 == maximizedID } ? aimed + maximizedGroupIDs : aimed, by: delta)
+    }
+
+    /// Puts the visible windows in this order, in one change: every write to the queue redraws the
+    /// strips, and halfway through a window would be in it twice.
+    private func arrangeVisible(_ order: [ManagedWindow]) {
+        var next = windows
+        for (slot, index) in visibleIndices.enumerated() { next[index] = order[slot] }
+        guard next.map(\.id) != windows.map(\.id) else { return }
+        windows = next
+        seatAim()
+    }
+
+    /// The windows the strip shows as one entry with this one. Its group, or a fullscreen window and
+    /// what it covers.
+    private func entry(of id: CGWindowID) -> Set<CGWindowID> {
+        if let group = group(of: id) { return Set(group.ids) }
+        let stack = maximizedGroupIDs
+        return stack.contains(id) ? Set(stack) : [id]
+    }
+
+    /// Where a step from `position` in `order` leads, past the entry next to it on the strip, which
+    /// stands where its first window is. Windows moving within an entry of their own go one by one.
+    private func slot(after position: Int, by delta: Int, in order: [ManagedWindow], moving: Set<CGWindowID>) -> Int {
+        // The places in front of an entry, and the end.
+        var seen = Set<CGWindowID>()
+        var stops = order.indices.filter { index in
+            let entry = entry(of: order[index].id)
+            defer { seen.formUnion(entry) }
+            return !entry.isDisjoint(with: moving) || !seen.contains(order[index].id)
+        }
+        stops.append(order.count)
+        let ahead = delta > 0 ? stops.filter { $0 > position } : stops.filter { $0 < position }.reversed()
+        guard delta != 0, !ahead.isEmpty else { return position }
+        return ahead[min(abs(delta), ahead.count) - 1]
     }
 
     /// Moves a set of windows one slot along the queue, keeping them together.
@@ -392,21 +588,21 @@ final class WindowQueueModel: ObservableObject {
         let group = visible.filter { ids.contains($0.id) }
         guard !group.isEmpty else { return }
         guard let first = visible.firstIndex(where: { ids.contains($0.id) }) else { return }
-        let destination = min(max(first + delta, 0), visible.count - group.count)
+        var order = visible.filter { !ids.contains($0.id) }
+        let destination = slot(after: first, by: delta, in: order, moving: ids)
         guard destination != first else { return }
         noteManualReorder()
 
-        var order = visible.filter { !ids.contains($0.id) }
         order.insert(contentsOf: group, at: destination)
-        for (slot, index) in visibleIndices.enumerated() {
-            windows[index] = order[slot]
-        }
+        arrangeVisible(order)
     }
 
     /// Moves the aim within the visible slice without focusing anything, wrapping around at the
     /// ends unless that is turned off.
     @discardableResult
     func moveAim(by delta: Int) -> ManagedWindow? {
+        // A key still on its way when the mode ended does not open it again.
+        guard aimingID != nil else { return nil }
         if delta != 0 { lastAimStep = delta }
         aimAnchorID = nil
         aimPinnedIDs = []
@@ -457,12 +653,20 @@ final class WindowQueueModel: ObservableObject {
         lockedGroupID.flatMap { id in groups.first { $0.id == id } }
     }
 
+    /// The window to be in when cycling is locked to that group from aiming.
+    func windowToLock(in group: WindowGroup) -> CGWindowID? {
+        if let selectedID, group.ids.contains(selectedID) { return selectedID }
+        if let aimingID, group.ids.contains(aimingID) { return aimingID }
+        return members(of: group).first?.id
+    }
+
     /// Locks cycling to the selected window's group, or lifts the lock. Returns the group now
     /// locked, nil when unlocked or there is no group to lock.
     @discardableResult
     func toggleGroupLock() -> WindowGroup? {
         if lockedGroupID != nil {
             lockedGroupID = nil
+            for id in absences.keys { absences[id]?.wasLocked = false }
             return nil
         }
         guard let group = openGroup ?? selectedID.flatMap({ self.group(of: $0) }) else { return nil }
@@ -491,6 +695,16 @@ final class WindowQueueModel: ObservableObject {
     /// Puts windows in a group of their own, taking them out of any group they were in.
     @discardableResult
     func makeGroup(_ ids: [CGWindowID]) -> WindowGroup? {
+        // The number of a group these windows end for good may still have its colour.
+        let taken = awayGroupIDs
+        forgetGroups(of: ids)
+        // Grouped by hand they are windows of their own, and none is a tab still on its way.
+        for id in ids { latecomers[id] = nil }
+        return formGroup(ids, avoiding: taken)
+    }
+
+    @discardableResult
+    private func formGroup(_ ids: [CGWindowID], number old: Int? = nil, avoiding taken: Set<Int> = []) -> WindowGroup? {
         let moving = Set(ids)
         for index in groups.indices { groups[index].ids.removeAll { moving.contains($0) } }
         groups.removeAll { $0.ids.count < 2 }
@@ -499,9 +713,16 @@ final class WindowQueueModel: ObservableObject {
         if let open = openGroupID, !groups.contains(where: { $0.id == open }) { openGroupID = nil }
         if let inside = aimInsideGroupID, !groups.contains(where: { $0.id == inside }) { aimInsideGroupID = nil }
         dropStaleGroupLock()
+        // Once the new group is made: the selected window may have left the one open for it.
+        defer {
+            seatAim()
+            closeGroupLeftOpen()
+        }
         guard ids.count > 1 else { return nil }
         var number = 1
-        while groups.contains(where: { $0.id == number }) { number += 1 }
+        let away = taken.union(awayGroupIDs)
+        while groups.contains(where: { $0.id == number }) || away.contains(number) { number += 1 }
+        if let old, !groups.contains(where: { $0.id == old }) { number = old }
         let group = WindowGroup(id: number, ids: ids)
         groups.append(group)
         return group
@@ -510,9 +731,25 @@ final class WindowQueueModel: ObservableObject {
     /// Breaks up the group a window belongs to; every window stays in the queue where it is.
     func ungroup(containing id: CGWindowID) {
         guard let group = group(of: id) else { return }
+        forgetGroups(of: group.ids)
         groups.removeAll { $0.id == group.id }
         if openGroupID == group.id { openGroupID = nil }
+        if aimInsideGroupID == group.id { aimInsideGroupID = nil }
         dropStaleGroupLock()
+        seatAim()
+        closeGroupLeftOpen()
+    }
+
+    /// Selects without the user having picked anything: the window they were in is gone, or the
+    /// workspace has changed. The open group follows, as it does with `select`.
+    private func passSelection(to id: CGWindowID?) {
+        if Diagnostics.isEnabled, selectedID != id {
+            Diagnostics.note("selection passes to \(id.map(String.init) ?? "none")")
+        }
+        noteUse(of: id)
+        if selectedID != id { selectedID = id }
+        let group = id.flatMap { group(of: $0)?.id }
+        if openGroupID != group { openGroupID = group }
     }
 
     /// The first window of each group is the one the queue stops at; the rest are reached by
@@ -620,8 +857,25 @@ final class WindowQueueModel: ObservableObject {
                   $0.spaceID == space && (covering?.contains($0.id) ?? true)
               })
         else { return }
-        let window = windows.remove(at: index)
-        windows.insert(window, at: min(first, windows.count))
+        // Changed as a whole: every assignment is published, and a queue without the window, even
+        // for a moment, reads as the window having closed.
+        var next = windows
+        let window = next.remove(at: index)
+        next.insert(window, at: min(first, next.count))
+        windows = next
+        // What was aimed at may be covered now, and the aim goes to what covers it.
+        guard aimingID != nil else { return }
+        let covered = Set(windows.filter(isCovered).map(\.id))
+        if let aim = aimingID, covered.contains(aim) {
+            isSeatingAim = true
+            aimAnchorID = nil
+            aimPinnedIDs = []
+            isSeatingAim = false
+            aimingID = id
+        } else {
+            chosenAim.subtract(covered)
+        }
+        seatAim()
     }
 
     /// The window is no longer maximized: the queue goes back to the order it had.
@@ -651,6 +905,7 @@ final class WindowQueueModel: ObservableObject {
         }
         windows = rest
         if autoSortByWorkspace { sortByWorkspace() }
+        seatAim()
     }
 
     /// Whether a window is one of those the maximized window is covering: the rest of its
@@ -658,9 +913,12 @@ final class WindowQueueModel: ObservableObject {
     /// step out of the group to the workspace's other windows.
     func isCovered(_ window: ManagedWindow) -> Bool {
         guard let maximizedID, window.id != maximizedID,
-              let maximized = windows.first(where: { $0.id == maximizedID }),
+              // Minimized, it covers nothing until it is back.
+              let maximized = windows.first(where: { $0.id == maximizedID }), !maximized.isMinimized,
               window.spaceID != nil, window.spaceID == maximized.spaceID
         else { return false }
+        // Monitors can share one workspace, and it covers only its own.
+        if let own = monitorID(of: window), let its = monitorID(of: maximized), own != its { return false }
         guard let mates = coveredMates(of: maximizedID) else { return true }
         return mates.contains(window.id)
     }
@@ -699,6 +957,48 @@ final class WindowQueueModel: ObservableObject {
         return stops
     }
 
+    /// Where a window dropped at `target` goes. Dropped on a group it is not in, that is beside the
+    /// group, past all of it when carried down the strip, never between its windows.
+    func dropPlace(of id: CGWindowID, at target: Int) -> Int {
+        let visible = visibleWindows
+        guard visible.indices.contains(target), group(of: id)?.id != group(of: visible[target].id)?.id,
+              let span = groupSpan(of: visible[target].id), let origin = visible.firstIndex(where: { $0.id == id })
+        else { return target }
+        guard target > origin else { return span.lowerBound }
+        // The group is drawn as one tile where its first window is, so right after it comes the next
+        // thing drawn, even with more of the group's windows further on.
+        return nextEntry(after: span.lowerBound, in: visible, without: [id]).map { $0 - 1 } ?? visible.count - 1
+    }
+
+    /// The first window after a place that has a tile of its own there, or starts a group's.
+    private func nextEntry(after place: Int, in visible: [ManagedWindow], without moving: Set<CGWindowID>) -> Int? {
+        var drawn = Set(visible[...place].compactMap { group(of: $0.id)?.id })
+        for index in visible.indices.dropFirst(place + 1) where !moving.contains(visible[index].id) {
+            guard let group = group(of: visible[index].id)?.id else { return index }
+            if drawn.insert(group).inserted { return index }
+        }
+        return nil
+    }
+
+    /// Where windows carried as one land among the rest. In front of what they are dropped on when
+    /// carried up the strip, behind it when carried down, a group counting as one.
+    func blockPlace(of moving: Set<CGWindowID>, at target: Int, from origin: Int) -> Int {
+        let visible = visibleWindows
+        guard visible.indices.contains(target) else { return max(min(target, visible.count - moving.count), 0) }
+        var place = target > origin ? target + 1 : target
+        if !moving.contains(visible[target].id), let span = groupSpan(of: visible[target].id) {
+            place = target > origin ? nextEntry(after: span.lowerBound, in: visible, without: moving) ?? visible.count : span.lowerBound
+        }
+        return max(place - visible.prefix(place).count { moving.contains($0.id) }, 0)
+    }
+
+    /// Groups with a window away that may come back to them. Their numbers and colours are kept.
+    var awayGroupIDs: Set<Int> {
+        let grouped = absences.filter { $0.value.group != nil }
+        let there = existing(Set(grouped.keys))
+        return Set(grouped.compactMap { id, absence in absence.isHidden || there.contains(id) ? absence.group?.id : nil })
+    }
+
     /// Visible positions of the first and last window of the group `id` belongs to, which the strip
     /// shows as a single entry. Nil for a window in no group.
     func groupSpan(of id: CGWindowID) -> ClosedRange<Int>? {
@@ -732,6 +1032,7 @@ final class WindowQueueModel: ObservableObject {
         guard let order = queueAfterMoving(id, toPlaceInGroup: target) else { return }
         noteManualReorder()
         windows = order
+        seatAim()
     }
 
     // MARK: - Reconciliation
@@ -755,7 +1056,8 @@ final class WindowQueueModel: ObservableObject {
     /// and only the tab in front is ordered in. Switching tabs therefore looks like one window
     /// closing and another opening: same app, same workspace, same frame. The one arriving takes the
     /// place of the one that went, rather than being treated as new and put after the selection.
-    private func tabHandoffs(vanished: [ManagedWindow], arriving: inout [ManagedWindow])
+    /// - Parameter present: the windows there now that were in the queue before.
+    private func tabHandoffs(vanished: [ManagedWindow], arriving: inout [ManagedWindow], present: [ManagedWindow])
         -> [CGWindowID: ManagedWindow] {
         var handoffs: [CGWindowID: ManagedWindow] = [:]
         for old in vanished {
@@ -767,8 +1069,50 @@ final class WindowQueueModel: ObservableObject {
             else { continue }
             handoffs[old.id] = arriving.remove(at: index)
         }
+        // A look at the wrong moment finds both tabs, and the new one is in the queue already.
+        latecomers = latecomers.filter { Date().timeIntervalSince($0.value) < 4 }
+        for old in vanished where handoffs[old.id] == nil {
+            // A tab behind another still exists. A window that was closed does not.
+            guard let frame = old.frame, let spaceID = old.spaceID, !latecomers.isEmpty, stillExists(old.id),
+                  let twin = present.first(where: { new in
+                      latecomers[new.id].map { $0 > latecomers[old.id] ?? .distantPast } == true && new.pid == old.pid && new.spaceID == spaceID
+                          && new.frame.map { Self.sameFrame($0, frame) } == true
+                  })
+            else { continue }
+            latecomers[twin.id] = nil
+            handoffs[old.id] = twin
+        }
         return handoffs
     }
+
+    /// A look between the two finds neither tab. The one that turns up right after takes over what is
+    /// remembered of the one that went, which still exists behind it.
+    /// - Returns: the new ids, each with the old one.
+    private func lateTabs(arriving: [ManagedWindow]) -> [CGWindowID: CGWindowID] {
+        let recent = absences.filter { !$0.value.isHidden && Date().timeIntervalSince($0.value.since) < 1 }
+        guard !arriving.isEmpty, !recent.isEmpty else { return [:] }
+        var there = existing(Set(recent.keys)).subtracting(arriving.map(\.id))
+        var tabs: [CGWindowID: CGWindowID] = [:]
+        // One away for longer was a window of its own once, before it became a tab.
+        let isFree = { (id: CGWindowID) in self.absences[id].map { !$0.isHidden && recent[id] == nil } ?? true }
+        for new in arriving where isFree(new.id) {
+            guard let frame = new.frame, let space = new.spaceID, let old = recent.filter({ id, absence in
+                there.contains(id) && absence.pid == new.pid && absence.spaceID == space
+                    && absence.frame.map { Self.sameFrame($0, frame) } == true
+            }).max(by: { ($0.value.since, $0.key) < ($1.value.since, $1.key) })?.key else { continue }
+            there.remove(old)
+            tabs[new.id] = old
+            absences[new.id] = absences.removeValue(forKey: old)
+            handOff(old, to: new.id)
+        }
+        return tabs
+    }
+
+    /// The selection as it last passed from a window that went to its neighbour, until something is picked.
+    private var inheritance: (from: CGWindowID, to: CGWindowID)?
+
+    /// When the windows new to the queue came, for a moment.
+    private var latecomers: [CGWindowID: Date] = [:]
 
     private static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) <= 2 && abs(a.minY - b.minY) <= 2
@@ -777,12 +1121,33 @@ final class WindowQueueModel: ObservableObject {
 
     /// Points everything that named `old` at `new` instead.
     private func handOff(_ old: CGWindowID, to new: CGWindowID) {
+        // The new one may have been in the queue for a moment, and in a group there. It takes the old
+        // one's place in everything instead.
+        for index in groups.indices { groups[index].ids.removeAll { $0 == new } }
+        for index in tiledGroups.indices { tiledGroups[index].ids.removeAll { $0 == new } }
+        for (space, id) in lastUsed where id == old { lastUsed[space] = new }
         let swap = { (id: CGWindowID) in id == old ? new : id }
+        // Windows that are away know the old one by its place and group too.
+        let takeOver = { (ids: [CGWindowID]) in ids.contains(old) ? ids.filter { $0 != new }.map(swap) : ids }
+        absences = absences.mapValues { absence in
+            var absence = absence
+            absence.order = takeOver(absence.order)
+            if let ids = absence.group?.ids { absence.group?.ids = takeOver(ids) }
+            return absence
+        }
+        if let passed = inheritance { inheritance = (swap(passed.from), swap(passed.to)) }
         if selectedID == old { selectedID = new }
+        // The new one is not in the queue yet, which is no change of what is aimed at.
+        isSeatingAim = true
+        defer { isSeatingAim = false }
+        chosenAim = Set(chosenAim.map(swap))
         if aimingID == old { aimingID = new }
         if aimAnchorID == old { aimAnchorID = new }
         if aimPinnedIDs.contains(old) { aimPinnedIDs = Set(aimPinnedIDs.map(swap)) }
         if maximizedID == old { maximizedID = new }
+        if let place = placeBeforeMaximize {
+            placeBeforeMaximize = (after: place.after.map(swap), before: place.before.map(swap))
+        }
         for index in groups.indices where groups[index].ids.contains(old) {
             groups[index].ids = groups[index].ids.map(swap)
         }
@@ -794,6 +1159,157 @@ final class WindowQueueModel: ObservableObject {
         }
         Diagnostics.note("tab handoff: \(old) → \(new)")
         onHandoff?(old, new)
+    }
+
+    /// Whether macOS still has a window that is out of the queue.
+    var existing: (Set<CGWindowID>) -> Set<CGWindowID> = SpacesBridge.existing
+    var stillExists: (CGWindowID) -> Bool {
+        get { { [existing] in !existing([$0]).isEmpty } }
+        set { existing = { $0.filter(newValue) } }
+    }
+
+    /// Windows no longer in the queue that may come back to it. An app hidden, a window on its way into
+    /// fullscreen. What is known about them is worth keeping while the WindowServer knows them.
+    var absentIDs: Set<CGWindowID> { Set(absences.keys) }
+
+    var isAppHidden: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.isHidden == true }
+
+    /// Windows out of the queue because their app was hidden. They come back with it.
+    var hiddenIDs: Set<CGWindowID> { Set(absences.filter(\.value.isHidden).keys) }
+
+    /// Where a window that dropped out of the queue belongs, should it come back. Window ids are not
+    /// used again while the user is logged in, so one that comes back is the same window.
+    private struct Absence {
+        /// The whole queue as it was.
+        var order: [CGWindowID]
+        var group: WindowGroup?
+        let pid: pid_t?
+        let frame: CGRect?
+        /// Whether that group was the open one, and the locked one.
+        let wasOpen: Bool
+        var wasLocked: Bool
+        let spaceID: UInt64?
+        /// It went with its app hidden, rather than closed.
+        let isHidden: Bool
+        let since: Date
+    }
+    private var absences: [CGWindowID: Absence] = [:]
+    /// The queue as it was when a window went into macOS fullscreen, for its place on the way back.
+    private var ordersBeforeFullscreen: [CGWindowID: [CGWindowID]] = [:]
+    /// Closed windows are in there too, and never come back.
+    private static let absencesKept = 200
+
+    /// The queue with the windows that are away in their places, so that one leaving now and one that
+    /// left before know of each other whichever comes back first.
+    private func withAbsent(_ order: [CGWindowID]) -> [CGWindowID] {
+        var whole = order
+        let present = Set(order)
+        // The last to go first, since it knew of those before it.
+        let there = existing(Set(absences.keys))
+        let away = absences.filter { !present.contains($0.key) && ($0.value.isHidden || there.contains($0.key)) }
+            .sorted { ($0.value.since, $1.key) > ($1.value.since, $0.key) }
+        for (id, absence) in away {
+            guard let origin = absence.order.firstIndex(of: id) else { continue }
+            if let index = absence.order[..<origin].reversed().lazy.compactMap({ whole.firstIndex(of: $0) }).first {
+                whole.insert(id, at: index + 1)
+            } else if let index = absence.order[(origin + 1)...].lazy.compactMap({ whole.firstIndex(of: $0) }).first {
+                whole.insert(id, at: index)
+            }
+        }
+        return whole
+    }
+
+    private func noteAbsences(_ gone: [CGWindowID], order: [CGWindowID]) {
+        let order = gone.isEmpty ? order : withAbsent(order)
+        for id in gone {
+            let window = windows.first { $0.id == id }
+            var group = group(of: id)
+            // With others of the group away already, it is the whole one that all of them come back to.
+            if let known = group, let whole = absences.values.compactMap(\.group).filter({ $0.id == known.id && !Set($0.ids).isDisjoint(with: known.ids) })
+                .max(by: { $0.ids.count < $1.ids.count }) {
+                group?.ids = whole.ids + known.ids.filter { !whole.ids.contains($0) }
+            }
+            // The last one of it here is in no group by now.
+            let last = group != nil ? nil : absences.values.filter { $0.group?.ids.contains(id) ?? false }
+                .max { ($0.group?.ids.count ?? 0) < ($1.group?.ids.count ?? 0) }
+            group = group ?? last?.group
+            absences[id] = Absence(order: ordersBeforeFullscreen[id] ?? order, group: group, pid: window?.pid, frame: window?.frame,
+                                   wasOpen: last?.wasOpen ?? (group != nil && group?.id == openGroupID),
+                                   wasLocked: last?.wasLocked ?? (group != nil && group?.id == lockedGroupID), spaceID: window?.spaceID,
+                                   isHidden: window.map { isAppHidden($0.pid) } ?? false, since: Date())
+        }
+        guard absences.count > Self.absencesKept else { return }
+        let old = absences.sorted { $0.value.since < $1.value.since }.prefix(absences.count - Self.absencesKept)
+        for (id, _) in old { absences[id] = nil }
+    }
+
+    /// The place in `queue` of a window that is back, after the nearest window that was before it.
+    private static func place(of id: CGWindowID, in queue: [ManagedWindow], from order: [CGWindowID]) -> Int? {
+        guard let origin = order.firstIndex(of: id) else { return nil }
+        for before in order[..<origin].reversed() {
+            if let index = queue.firstIndex(where: { $0.id == before }) { return index + 1 }
+        }
+        for after in order[(origin + 1)...] {
+            if let index = queue.firstIndex(where: { $0.id == after }) { return index }
+        }
+        return nil
+    }
+
+    /// Whether the window there has the same ones before and after it as in that order.
+    private static func isInPlace(_ index: Int, in queue: [ManagedWindow], from order: [CGWindowID]) -> Bool {
+        guard let origin = order.firstIndex(of: queue[index].id) else { return true }
+        let earlier = Set(order[..<origin]), later = Set(order[(origin + 1)...])
+        return !queue[..<index].contains { later.contains($0.id) } && !queue[(index + 1)...].contains { earlier.contains($0.id) }
+    }
+
+    /// Puts windows that are back into the group they were in, or makes it again with the ones left of it.
+    private func rejoinGroups(_ back: [CGWindowID: Absence]) {
+        let present = Set(windows.map(\.id))
+        for (id, absence) in back.sorted(by: { $0.key < $1.key }) {
+            guard let old = absence.group?.ids, group(of: id) == nil else { continue }
+            if let index = groups.firstIndex(where: { !Set($0.ids).isDisjoint(with: old) }) {
+                let members = groups[index].ids + [id]
+                groups[index].ids = old.filter(members.contains) + members.filter { !old.contains($0) }
+            } else {
+                let left = old.filter { present.contains($0) && group(of: $0) == nil }
+                guard left.count > 1, let group = formGroup(left, number: absence.group?.id) else { continue }
+                if absence.wasOpen, let selectedID, group.ids.contains(selectedID) { openGroupID = group.id }
+                if absence.wasLocked, lockedGroupID == nil { lockedGroupID = group.id }
+            }
+        }
+    }
+
+    /// The user has grouped these windows anew or broken their group up, so none that is away comes
+    /// back into the group as it was.
+    private func forgetGroups(of ids: [CGWindowID]) {
+        for (id, absence) in absences where absence.group.map({ !Set($0.ids).isDisjoint(with: ids) }) == true {
+            absences[id]?.group = nil
+        }
+    }
+
+    /// A window in macOS fullscreen is sorted behind the desktops. On its way back it goes where it was.
+    private func returnFromFullscreen(_ next: inout [ManagedWindow], back: [CGWindowID: Absence],
+                                      arriving: [ManagedWindow], previousOrder: [CGWindowID]) {
+        let isFullscreen = { (space: UInt64?) in
+            space.map { !self.spaceOrder.isEmpty && !self.spaceOrder.contains($0) } ?? false
+        }
+        let present = Set(next.map(\.id)).union(arriving.map(\.id))
+        ordersBeforeFullscreen = ordersBeforeFullscreen.filter { present.contains($0.key) || absences[$0.key] != nil }
+        for window in arriving {
+            ordersBeforeFullscreen[window.id] = isFullscreen(window.spaceID) ? back[window.id]?.order : nil
+        }
+        let before = Dictionary(windows.map { ($0.id, $0.spaceID) }, uniquingKeysWith: { first, _ in first })
+        for window in next {
+            guard let old = before[window.id], isFullscreen(old) != isFullscreen(window.spaceID) else { continue }
+            if isFullscreen(window.spaceID) {
+                ordersBeforeFullscreen[window.id] = previousOrder
+            } else if let order = ordersBeforeFullscreen.removeValue(forKey: window.id),
+                      let index = next.firstIndex(where: { $0.id == window.id }),
+                      !Self.isInPlace(index, in: next, from: order) {
+                next.remove(at: index)
+                next.insert(window, at: Self.place(of: window.id, in: next, from: order) ?? index)
+            }
+        }
     }
 
     // MARK: - Where new windows go
@@ -848,20 +1364,29 @@ final class WindowQueueModel: ObservableObject {
 
     /// Merges a freshly enumerated set of windows into the queue, preserving existing order.
     func reconcile(with discovered: [ManagedWindow]) {
+        changeView { takeIn(discovered) }
+        // The aim may have been what kept a group open, and have left it with its window.
+        closeGroupLeftOpen()
+    }
+
+    private func takeIn(_ discovered: [ManagedWindow]) {
         let discoveredByID = Dictionary(uniqueKeysWithValues: discovered.map { ($0.id, $0) })
         let knownIDs = Set(windows.map(\.id))
         var arriving = discovered.filter { !knownIDs.contains($0.id) }
         let handoffs = tabHandoffs(vanished: windows.filter { discoveredByID[$0.id] == nil },
-                                   arriving: &arriving)
+                                   arriving: &arriving, present: discovered.filter { knownIDs.contains($0.id) })
         for (old, new) in handoffs { handOff(old, to: new.id) }
         // If the selected window is about to disappear, where it was decides what comes next.
         let previousOrder = windows.map(\.id)
+        orderBefore = previousOrder
         let vanishedSelection = selectedID.flatMap { id in
             discoveredByID[id] == nil ? windows.first { $0.id == id } : nil
         }
+        let taken = Set(handoffs.values.map(\.id))
+        noteAbsences(previousOrder.filter { discoveredByID[$0] == nil && handoffs[$0] == nil }, order: previousOrder)
         var next: [ManagedWindow] = []
 
-        for existing in windows {
+        for existing in windows where !taken.contains(existing.id) {
             // A tab brought to the front stands where the tab it replaced stood.
             if let tab = handoffs[existing.id] {
                 next.append(tab)
@@ -878,19 +1403,48 @@ final class WindowQueueModel: ObservableObject {
         // New windows land directly after the current one, the way a tiling WM inserts next to the
         // focused client, rather than at the far end of the queue.
         var fresh = arriving
+        let late = lateTabs(arriving: arriving)
+        // At the start every window is new, and none of them a new tab.
+        if !windows.isEmpty { for window in arriving where late[window.id] == nil { latecomers[window.id] = Date() } }
+        var back = absences.filter { absence in arriving.contains { $0.id == absence.key } }
+        for id in back.keys { absences[id] = nil }
+        // One that turns up on another workspace was closed and opened again there, which makes it a
+        // new one. macOS fullscreen is no workspace, and going in or out of it is not moving away.
+        back = back.filter { id, absence in
+            guard let old = absence.spaceID, let new = arriving.first(where: { $0.id == id })?.spaceID, old != new else { return true }
+            return !spaceOrder.contains(old) || !spaceOrder.contains(new)
+        }
 
-        // A window opening on the empty workspace the user is on takes the marked place.
+        returnFromFullscreen(&next, back: back, arriving: arriving, previousOrder: previousOrder)
+
+        // A window opening on the empty workspace the user is on takes the marked place. One that is
+        // back has a place of its own, and the one last in use there comes first.
+        let fillers = emptySlot.map { slot in
+            fresh.indices.filter { (fresh[$0].spaceID ?? currentSpaceID) == slot.spaceID }
+        } ?? []
         if let slot = emptySlot,
-           let filler = fresh.firstIndex(where: { ($0.spaceID ?? currentSpaceID) == slot.spaceID }) {
+           let filler = fillers.first(where: { fresh[$0].id == lastUsed[slot.spaceID] }) ?? fillers.first {
             let window = fresh.remove(at: filler)
-            let index = slot.beforeID.flatMap { id in next.firstIndex { $0.id == id } } ?? next.count
+            let index = back[window.id].flatMap { Self.place(of: window.id, in: next, from: $0.order) }
+                ?? slot.beforeID.flatMap { id in next.firstIndex { $0.id == id } } ?? next.count
             next.insert(window, at: index)
             emptySlot = nil
-            selectedID = window.id
+            passSelection(to: window.id)
             slotFilledID = window.id
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 if self?.slotFilledID == window.id { self?.slotFilledID = nil }
             }
+        }
+
+        // One that was here before goes back where it was.
+        let returning = fresh.filter { back[$0.id] != nil }
+            .sorted { (back[$0.id]?.order.firstIndex(of: $0.id) ?? 0) < (back[$1.id]?.order.firstIndex(of: $1.id) ?? 0) }
+        for window in returning {
+            guard let order = back[window.id]?.order,
+                  let index = Self.place(of: window.id, in: next, from: order) ?? (next.isEmpty ? 0 : nil) else { continue }
+            next.insert(window, at: index)
+            fresh.removeAll { $0.id == window.id }
+            Diagnostics.note("back in the queue: \(window.appName) \(window.id)")
         }
 
         if !fresh.isEmpty {
@@ -920,16 +1474,34 @@ final class WindowQueueModel: ObservableObject {
             }
         }
 
-        guard next != windows else { return }
+        guard next != windows else {
+            // Equality leaves out what the strip does not show, but the frame is how a switched tab
+            // is matched to its window, and the element is how a window is reached at all.
+            let moved = zip(next, windows).contains { new, old in
+                new.frame != old.frame || (new.element != nil && old.element == nil)
+            }
+            if moved { windows = next }
+            return
+        }
         windows = next
-        if !arriving.isEmpty { onWindowsArrived?(arriving) }
+        // One that was only out of the queue with its app hidden has not just been opened. One that was
+        // closed has, even when its app kept it and shows the same one again.
+        let opened = arriving.filter { back[$0.id]?.isHidden != true && late[$0.id] == nil }
+        if !opened.isEmpty { onWindowsArrived?(opened) }
         // A window that has gone leaves its group; one window is not a group.
         if !groups.isEmpty {
             let present = Set(windows.map(\.id))
             for index in groups.indices { groups[index].ids.removeAll { !present.contains($0) } }
             groups.removeAll { $0.ids.count < 2 }
             if let openGroupID, !groups.contains(where: { $0.id == openGroupID }) { self.openGroupID = nil }
+            if let inside = aimInsideGroupID, !groups.contains(where: { $0.id == inside }) { aimInsideGroupID = nil }
             dropStaleGroupLock()
+        }
+        rejoinGroups(back)
+        // The selection went to the neighbour of a tab that was only being switched.
+        if let passed = inheritance, selectedID == passed.to, late[passed.from] != nil {
+            inheritance = nil
+            passSelection(to: passed.from)
         }
         // A tiled window that has gone leaves its group; below two there is no layout left.
         if !tiledGroups.isEmpty {
@@ -944,7 +1516,6 @@ final class WindowQueueModel: ObservableObject {
             self.maximizedID = nil
             placeBeforeMaximize = nil
         }
-        keepAimOnQueue(previousOrder: previousOrder)
         if autoSortByWorkspace { sortByWorkspace() }
         if let vanished = vanishedSelection {
             followVanishedSelection(vanished, previousOrder: previousOrder)
@@ -953,44 +1524,41 @@ final class WindowQueueModel: ObservableObject {
         clampSelection()
     }
 
-    func updateSpaces(_ spaces: [CGWindowID: UInt64]) {
-        var changed = false
-        for index in windows.indices {
-            let resolved = spaces[windows[index].id]
-            if resolved != nil, windows[index].spaceID != resolved {
-                windows[index].spaceID = resolved
-                changed = true
-            }
+    /// The window that takes over when `id` closes: only for the one in use, since closing another
+    /// from the strip is no reason to go anywhere.
+    /// - Parameter along: windows closing in the same go.
+    func successor(closing id: CGWindowID, along: Set<CGWindowID> = []) -> ManagedWindow? {
+        guard id == selectedID, let window = selectedWindow else { return nil }
+        // On the workspace in view, only a window that is also here can take over; with none left
+        // the strip falls back to an empty slot once the window is gone.
+        if let space = window.spaceID, space == currentSpaceID {
+            return nearestWindow(on: space, to: window, in: windows.map(\.id), excluding: along)
         }
-        guard changed else { return }
+        guard let first = neighbour(after: id) else { return nil }
+        return along.contains(first.id) ? visibleWindows.first { $0.id != id && !along.contains($0.id) } : first
+    }
+
+    func updateSpaces(_ spaces: [CGWindowID: UInt64]) {
+        // Put back in one go: each write to the queue redraws every strip.
+        var updated = windows
+        for index in updated.indices {
+            if let space = spaces[updated[index].id] { updated[index].spaceID = space }
+        }
+        guard updated != windows else { return }
+        windows = updated
         if autoSortByWorkspace { sortByWorkspace() }
         updateEmptySlot()
-        objectWillChange.send()
+        seatAim()
     }
 
     private func clampSelection() {
         if let selectedID, windows.contains(where: { $0.id == selectedID }) { return }
-        // On an empty workspace nothing is meant to be selected.
-        if emptySlot != nil {
-            selectedID = nil
-            return
+        // A fullscreen space goes with its window, and which desktop the user lands on is not known yet.
+        if let space = currentSpaceID, !spaceOrder.isEmpty, !spaceOrder.contains(space), lastWindow(on: space) == nil {
+            return passSelection(to: nil)
         }
-        selectedID = visibleWindows.first?.id
-    }
-
-    /// A window that closes while it is aimed at hands the aim to its nearest neighbour, and a run
-    /// whose anchor closed carries on from where the aim is.
-    private func keepAimOnQueue(previousOrder: [CGWindowID]) {
-        let present = Set(windows.map(\.id))
-        if let anchor = aimAnchorID, !present.contains(anchor) { aimAnchorID = nil }
-        aimPinnedIDs.formIntersection(present)
-        guard let aim = aimingID, !present.contains(aim), let origin = previousOrder.firstIndex(of: aim) else { return }
-        let visible = Set(visibleWindows.map(\.id))
-        let nearest = previousOrder.enumerated()
-            .filter { visible.contains($0.element) }
-            .min { abs($0.offset - origin) < abs($1.offset - origin) }
-        aimingID = nearest?.element ?? visibleWindows.first?.id
-        if aimAnchorID == aimingID { aimAnchorID = nil }
+        // On an empty workspace nothing is meant to be selected.
+        passSelection(to: emptySlot != nil ? nil : (currentSpaceID.flatMap(lastWindow(on:)) ?? visibleWindows.first)?.id)
     }
 
     // MARK: - Selection
@@ -998,16 +1566,26 @@ final class WindowQueueModel: ObservableObject {
     func select(id: CGWindowID, announce: Bool) {
         guard let window = windows.first(where: { $0.id == id }) else { return }
         // Selecting a window inside a group steps into it, and selecting anything else steps out.
-        openGroupID = group(of: id)?.id
+        let group = group(of: id)?.id
+        if openGroupID != group { openGroupID = group }
         if Diagnostics.isEnabled, selectedID != id {
             Diagnostics.note("select \(window.appName) id=\(id) announce=\(announce)")
         }
-        selectedID = id
-        emptySlot = nil
+        if selectedID != id { selectedID = id }
+        inheritance = nil
+        noteUse(of: id)
+        if emptySlot != nil { emptySlot = nil }
         // Picking a window says where the user is now; an earlier note of where a window being
         // opened should go (one that never turned up, like a sheet) no longer applies.
         arrivalAnchor = nil
         if announce { announcement.send(window) }
+    }
+
+    /// Selects a window picked by name or key. One behind the fullscreen window ends fullscreen
+    /// first, or it would be selected while out of the cycle.
+    func selectWithinReach(id: CGWindowID, announce: Bool) {
+        if let window = windows.first(where: { $0.id == id }), isCovered(window) { endFocus() }
+        select(id: id, announce: announce)
     }
 
     /// Moves the selection by `delta` positions within the visible slice, wrapping around at the
@@ -1082,11 +1660,17 @@ final class WindowQueueModel: ObservableObject {
             move(id: selectedID, toVisiblePosition: delta > 0 ? span.upperBound : span.lowerBound)
             return
         }
+        // The same goes for a fullscreen window and what it covers.
+        if let selectedID, group.contains(neighbour.id), !group.contains(selectedID) {
+            moveGroup([selectedID], by: delta)
+            return
+        }
         noteManualReorder()
         windows.swapAt(indices[position], indices[target])
     }
 
     private func noteManualReorder() {
+        ordersBeforeFullscreen = [:]
         guard autoSortByWorkspace else { return }
         autoSortByWorkspace = false
         onManualReorder?()
@@ -1128,18 +1712,20 @@ final class WindowQueueModel: ObservableObject {
 
     /// Puts the queue back into a previously saved order.
     ///
-    /// Greedy and forgiving: each saved key claims the first window still unplaced that matches it,
-    /// and anything the save does not mention keeps its discovered position at the end. A window
-    /// whose title has changed since simply fails to match, which costs nothing.
+    /// Greedy and forgiving: each saved key claims the first window still unplaced that matches it. A
+    /// key left over then claims a window of the same application, since titles change, and those of
+    /// windows on other workspaces cannot be read without Screen Recording access. Anything the save
+    /// does not account for keeps its discovered position at the end.
     func applyOrder(keys: [String]) {
         var remaining = windows
-        var ordered: [ManagedWindow] = []
-
-        for key in keys {
-            guard let index = remaining.firstIndex(where: { $0.orderKey == key }) else { continue }
-            ordered.append(remaining.remove(at: index))
+        func claim(_ matches: (ManagedWindow) -> Bool) -> ManagedWindow? {
+            remaining.firstIndex(where: matches).map { remaining.remove(at: $0) }
         }
-        ordered.append(contentsOf: remaining)
+        var placed = keys.map { key in claim { $0.orderKey == key } }
+        for (slot, key) in keys.enumerated() where placed[slot] == nil {
+            placed[slot] = claim { $0.isSameApp(asOrderKey: key) }
+        }
+        let ordered = placed.compactMap { $0 } + remaining
 
         guard ordered.map(\.id) != windows.map(\.id) else { return }
         windows = ordered
@@ -1153,8 +1739,9 @@ final class WindowQueueModel: ObservableObject {
     /// out of sight on another workspace.
     private func followVanishedSelection(_ vanished: ManagedWindow, previousOrder: [CGWindowID]) {
         guard let space = vanished.spaceID, space == currentSpaceID else { return }
-        if let nearest = nearestWindow(on: space, to: vanished.id, in: previousOrder) {
-            selectedID = nearest.id
+        if let nearest = nearestWindow(on: space, to: vanished, in: previousOrder) {
+            passSelection(to: nearest.id)
+            inheritance = (vanished.id, nearest.id)
             onSelectionInherited?(nearest.id, vanished)
         } else {
             showEmptySlot(for: space)
@@ -1178,12 +1765,17 @@ final class WindowQueueModel: ObservableObject {
             .map { candidates[$0] }
     }
 
-    /// The window on `space` closest in `order` to where `id` sits, `id` itself excluded.
-    func nearestWindow(on space: UInt64, to id: CGWindowID, in order: [CGWindowID],
+    /// The window on `space` closest in `order` to where `window` sits, that one excluded.
+    func nearestWindow(on space: UInt64, to window: ManagedWindow, in order: [CGWindowID],
                        excluding excluded: Set<CGWindowID> = []) -> ManagedWindow? {
+        let id = window.id
         guard let origin = order.firstIndex(of: id) else { return nil }
-        return visibleWindows
+        let here = visibleWindows
             .filter { $0.id != id && $0.spaceID == space && !$0.isMinimized && !excluded.contains($0.id) }
+        // Monitors can share one workspace. The keyboard stays on its own while that has others.
+        let monitor = monitorID(of: window)
+        let near = here.filter { monitorID(of: $0) == monitor }
+        return (near.isEmpty ? here : near)
             .min { left, right in
                 let leftDistance = order.firstIndex(of: left.id).map { abs($0 - origin) } ?? .max
                 let rightDistance = order.firstIndex(of: right.id).map { abs($0 - origin) } ?? .max
@@ -1197,13 +1789,21 @@ final class WindowQueueModel: ObservableObject {
     ///   for arriving on the workspace: during a switch already under way, the selection is the
     ///   window being travelled to.
     func updateEmptySlot(clearingSelection: Bool = false) {
-        // Before the first enumeration, or on a fullscreen space, there is nothing to say.
-        guard let current = currentSpaceID, spaceOrder.contains(current), !windows.isEmpty else { return }
+        // Before the first enumeration there is nothing to say.
+        guard let current = currentSpaceID, !windows.isEmpty else { return }
+        guard spaceOrder.contains(current) else {
+            // A fullscreen space has no place in the queue, and its window is the one in use.
+            if !spaceOrder.isEmpty, emptySlot != nil { emptySlot = nil }
+            if selectedID == nil, let window = visibleWindows.first(where: { $0.spaceID == current }) {
+                passSelection(to: window.id)
+            }
+            return
+        }
         let occupied = windows.contains { $0.spaceID == current && !$0.isMinimized }
 
         if occupied {
             // Arriving from an empty workspace, or a window turning up on this one.
-            guard emptySlot != nil else { return }
+            guard emptySlot != nil || selectedID == nil else { return }
             if Diagnostics.isEnabled {
                 let here = windows.filter { $0.spaceID == current && !$0.isMinimized }
                     .map { "\($0.appName) \($0.id)" }
@@ -1211,13 +1811,38 @@ final class WindowQueueModel: ObservableObject {
             }
             emptySlot = nil
             if selectedID == nil {
-                selectedID = visibleWindows.first { $0.spaceID == current && !$0.isMinimized }?.id
+                passSelection(to: lastWindow(on: current)?.id)
             }
         } else if emptySlot?.spaceID != current || emptySlot?.beforeID != slotAnchor(for: current) {
             let keep = clearingSelection ? nil : selectedID
             showEmptySlot(for: current)
-            if let keep { selectedID = keep }
+            if let keep { passSelection(to: keep) }
         }
+    }
+
+    /// The window last selected on each workspace.
+    private var lastUsed: [UInt64: CGWindowID] = [:]
+
+    private func noteUse(of id: CGWindowID?) {
+        guard let id, let space = windows.first(where: { $0.id == id })?.spaceID else { return }
+        lastUsed[space] = id
+    }
+
+    /// Where to carry on, on a workspace, which is the window last in use there, else the first one.
+    private func lastWindow(on space: UInt64) -> ManagedWindow? {
+        let here = visibleWindows.filter { $0.spaceID == space && !$0.isMinimized }
+        return here.first { $0.id == lastUsed[space] } ?? here.first
+    }
+
+    /// The window a shortcut means on a desktop just arrived at, which is the selected one, else the one last
+    /// in use there, else the one in front. Looks at the whole queue, as the strip may not have
+    /// caught up with the desktop yet.
+    func windowInUse(on space: UInt64, frontToBack: @autoclosure () -> [CGWindowID] = []) -> ManagedWindow? {
+        if let selected = selectedWindow, selected.spaceID == space { return selected }
+        let here = windows.filter { $0.spaceID == space && !$0.isMinimized }
+        guard !here.isEmpty else { return nil }
+        if let last = here.first(where: { $0.id == lastUsed[space] }) { return last }
+        return frontToBack().lazy.compactMap { id in here.first { $0.id == id } }.first ?? here.first
     }
 
     /// The first window of a later workspace, which a new window on `space` would go in front of.
@@ -1235,7 +1860,7 @@ final class WindowQueueModel: ObservableObject {
         if Diagnostics.isEnabled, emptySlot?.spaceID != space {
             Diagnostics.note("empty slot shown for space \(space)")
         }
-        selectedID = nil
+        passSelection(to: nil)
         emptySlot = EmptySlot(spaceID: space, beforeID: slotAnchor(for: space))
     }
 
@@ -1272,6 +1897,18 @@ final class WindowQueueModel: ObservableObject {
         rest.insert(contentsOf: moved, at: insertion)
         windows = rest
         updateEmptySlot()
+        seatAim()
+    }
+
+    /// The last of these windows that is on that workspace.
+    func last(of ids: [CGWindowID], onSpace space: UInt64) -> ManagedWindow? {
+        ids.reversed().lazy.compactMap { id in self.windows.first { $0.id == id && $0.spaceID == space } }.first
+    }
+
+    /// Windows sent to a workspace are there. Those that were already keep their place.
+    func arrived(_ ids: [CGWindowID], onSpace space: UInt64) {
+        let there = Set(windows.filter { $0.spaceID == space }.map(\.id))
+        relocate(ids.filter { !there.contains($0) }, toSpace: space)
     }
 
     /// The sort is stable, so the order the user arranged inside a workspace is kept; windows whose
@@ -1309,9 +1946,7 @@ final class WindowQueueModel: ObservableObject {
         var order = visible.filter { !moving.contains($0.id) }
         let destination = min(max(target, 0), order.count)
         order.insert(contentsOf: group, at: destination)
-        for (slot, index) in visibleIndices.enumerated() {
-            windows[index] = order[slot]
-        }
+        arrangeVisible(order)
     }
 
     /// Moves one window to an absolute slot within the visible slice, leaving windows the current
@@ -1330,17 +1965,21 @@ final class WindowQueueModel: ObservableObject {
         noteManualReorder()
 
         let sourceIndex = indices[position]
-        let window = windows.remove(at: sourceIndex)
-        // Recompute after removal so the destination slot is still correct.
-        let remaining = visibleIndices
+        // Changed as a whole, as in `beginFocus`.
+        var next = windows
+        let window = next.remove(at: sourceIndex)
+        // Where the other visible windows are with this one out.
+        let remaining = indices.filter { $0 != sourceIndex }.map { $0 > sourceIndex ? $0 - 1 : $0 }
         let insertionIndex: Int
         if target <= 0 {
             insertionIndex = remaining.first ?? 0
         } else if target >= remaining.count {
-            insertionIndex = (remaining.last.map { $0 + 1 }) ?? windows.count
+            insertionIndex = (remaining.last.map { $0 + 1 }) ?? next.count
         } else {
             insertionIndex = remaining[target]
         }
-        windows.insert(window, at: min(insertionIndex, windows.count))
+        next.insert(window, at: min(insertionIndex, next.count))
+        windows = next
+        seatAim()
     }
 }

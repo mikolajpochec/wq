@@ -3,12 +3,12 @@ import ApplicationServices
 
 /// Carries windows of other apps onto one workspace.
 ///
-/// macOS 26 refuses `SLSMoveWindowsToManagedSpace` for windows another process owns. What it still
-/// allows is assigning a whole application to a workspace — the Dock's "Assign To" option — which
+/// Each window is moved on its own where macOS lets it (`SingleWindowMover`). What every version still
+/// allows besides is assigning a whole application to a workspace (the Dock's "Assign To" option), which
 /// moves every window the app has there at once. Clearing the assignment straight away leaves the
 /// windows where they landed and lets the app open new windows wherever the user is, as before.
 ///
-/// The move is per application, so a window is only carried over when every other window of its
+/// That move is per application, so a window is only carried over when every other window of its
 /// app is going along or is already there; otherwise it would drag unrelated windows with it.
 final class WindowSpaceMover {
     private typealias ConnectionFn = @convention(c) () -> Int32
@@ -39,10 +39,42 @@ final class WindowSpaceMover {
         swapSpaces = symbol("SLSSpaceAddWindowsAndRemoveFromSpaces", as: SwapSpacesFn.self)
     }
 
-    var isAvailable: Bool { connectionID != 0 && (assign != nil || moveWindows != nil) }
+    var isAvailable: Bool { connectionID != 0 && (assign != nil || !singles.ways.isEmpty) }
 
-    /// Whether single windows can be moved without their application coming along.
-    var movesSingleWindows: Bool { connectionID != 0 && moveWindows != nil }
+    /// Whether a way of moving single windows is worth the wait. A macOS that refuses one ignores it
+    /// every time, and only waiting and looking shows that.
+    struct SingleMoves {
+        private var refusals = 0
+        private var works = false
+        var isWorthTrying: Bool { works || refusals < 2 }
+
+        /// - Parameters:
+        ///   - asked: how many windows were asked to move.
+        ///   - arrived: how many did.
+        mutating func note(asked: Int, arrived: Int) {
+            if arrived > 0 { works = true } else if asked > 0 { refusals += 1 }
+        }
+    }
+
+    private lazy var singles = SingleWindowMover(ways: [BridgedWindowMove.way, olderWay].compactMap { $0 })
+
+    /// The calls that did it before macOS 26. Three ways of saying the same thing, because which of
+    /// them a plain application is allowed to use is not documented and has changed between releases.
+    private var olderWay: SingleWindowMover.Way? {
+        guard connectionID != 0, let moveWindows else { return nil }
+        return .init(name: "one by one", takes: { window, _ in
+            BridgedWindowMove.canLeave(window.spaceID, desktops: Set(SpacesBridge.shared.userSpaceIDs))
+        }) { [connectionID, addWindowsToSpaces, removeWindowsFromSpaces, swapSpaces] windows, target in
+            let ids = windows.map { NSNumber(value: $0.id) } as CFArray
+            let targets = [NSNumber(value: target)] as CFArray
+            let sources = Set(windows.compactMap(\.spaceID)).map { NSNumber(value: $0) } as CFArray
+            moveWindows(connectionID, ids, target)
+            addWindowsToSpaces?(connectionID, ids, targets)
+            removeWindowsFromSpaces?(connectionID, ids, sources)
+            swapSpaces?(connectionID, ids, targets, sources)
+            return nil
+        }
+    }
 
     struct Result {
         /// Windows now on the target workspace, the ones already there included.
@@ -58,15 +90,12 @@ final class WindowSpaceMover {
         var result = Result(arrived: [], leftBehind: [])
         let selected = Set(windows.map(\.id))
 
-        // One window at a time, if the WindowServer will do it. `SLSMoveWindowsToManagedSpace` takes
-        // a list of window ids and a space, which is exactly what is wanted here — no application
-        // dragged along. Whether a process that is not the Dock is allowed to call it is not
-        // something the call itself says, so the windows' spaces are read back afterwards and
-        // anything that did not move falls through to moving its application.
-        let stragglers = moveIndividually(windows, to: target)
+        // Anything macOS will not move on its own falls through to moving its application.
+        let stragglers = singles.move(windows, to: target)
+        let desktops = Set(SpacesBridge.shared.userSpaceIDs)
 
         for (pid, group) in Dictionary(grouping: stragglers, by: \.pid) {
-            let away = group.filter { $0.spaceID != target }
+            let away = group.filter { $0.spaceID != target && BridgedWindowMove.canLeave($0.spaceID, desktops: desktops) }
             guard !away.isEmpty else { continue }
 
             let bystanders = queue.filter {
@@ -98,37 +127,6 @@ final class WindowSpaceMover {
         return result
     }
 
-    /// Asks the WindowServer to move each window on its own, and hands back the ones still where
-    /// they were — the ones that have to travel with their application instead.
-    private func moveIndividually(_ windows: [ManagedWindow], to target: UInt64) -> [ManagedWindow] {
-        guard let moveWindows else { return windows }
-        let away = windows.filter { $0.spaceID != target }
-        guard !away.isEmpty else { return [] }
-        let ids = away.map { NSNumber(value: $0.id) } as CFArray
-        moveWindows(connectionID, ids, target)
-
-        // Three ways of saying the same thing, because which of them a plain application is allowed
-        // to use is not documented and has changed between releases. They cost one call each, and
-        // the windows' own spaces, read back below, are what says whether any of them worked.
-        addWindowsToSpaces?(connectionID, ids, [NSNumber(value: target)] as CFArray)
-        let sources = Set(away.compactMap(\.spaceID)).map { NSNumber(value: $0) } as CFArray
-        removeWindowsFromSpaces?(connectionID, ids, sources)
-        swapSpaces?(connectionID, ids, [NSNumber(value: target)] as CFArray, sources)
-
-        // The WindowServer moves the windows on its own schedule, and asking where they are the
-        // instant after asking them to move answers with where they were. A few short looks give it
-        // time to catch up; anything still behind really is not coming this way.
-        var left = away
-        for _ in 0..<6 {
-            let now = SpacesBridge.shared.spaces(forWindows: left.map(\.id))
-            left = left.filter { now[$0.id] != target }
-            if left.isEmpty { break }
-            usleep(40_000)
-        }
-        Diagnostics.note("space mover: one by one, \(away.count - left.count) of \(away.count) reached \(target)")
-        return left
-    }
-
     /// Brings one window onto the workspace in view, without its application's other windows.
     ///
     /// This is a trick, not an interface. With "switch to a Space with open windows for the
@@ -139,14 +137,24 @@ final class WindowSpaceMover {
     /// windows are not focused and stay where they are.
     ///
     /// It is worth exactly as much as that setting and that behaviour, so the result is read back
-    /// from the WindowServer and the caller is told whether it worked.
-    @discardableResult
-    func pullToCurrentSpace(_ window: ManagedWindow) -> Bool {
+    /// from the WindowServer before the next one is asked for. `completion` runs on the main queue once
+    /// all have come or been given up on.
+    /// - Parameter isWanted: asked before each window; false ends it there, without `completion`. The
+    ///   user may have gone elsewhere or asked for another layout meanwhile.
+    func pullToCurrentSpace(_ windows: [ManagedWindow], while isWanted: @escaping () -> Bool,
+                            completion: @escaping () -> Void) {
+        guard isWanted() else { return }
+        guard let window = windows.first else { return completion() }
+        let rest = Array(windows.dropFirst())
+        let next = { [weak self] in
+            guard let self else { return completion() }
+            self.pullToCurrentSpace(rest, while: isWanted, completion: completion)
+        }
         guard !Self.activationFollowsApp,
               let current = SpacesBridge.shared.currentSpaceID,
               let app = NSRunningApplication(processIdentifier: window.pid)
-        else { return false }
-        if SpacesBridge.shared.spaces(forWindows: [window.id])[window.id] == current { return true }
+        else { return next() }
+        if SpacesBridge.shared.spaces(forWindows: [window.id])[window.id] == current { return next() }
 
         let element = Self.element(for: window) ?? window.element
         if let element {
@@ -156,15 +164,22 @@ final class WindowSpaceMover {
         }
         app.activate()
 
-        for _ in 0..<10 {
-            usleep(60_000)
-            if SpacesBridge.shared.spaces(forWindows: [window.id])[window.id] == current {
+        waitForArrival(of: window, on: current, looksLeft: 10, then: next)
+    }
+
+    private func waitForArrival(of window: ManagedWindow, on space: UInt64, looksLeft: Int,
+                                then next: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            if SpacesBridge.shared.spaces(forWindows: [window.id])[window.id] == space {
                 Diagnostics.note("space mover: pulled \(window.appName) \(window.id) here by activating it")
-                return true
+                next()
+            } else if looksLeft > 1 {
+                self?.waitForArrival(of: window, on: space, looksLeft: looksLeft - 1, then: next)
+            } else {
+                Diagnostics.note("space mover: \(window.appName) \(window.id) would not come here")
+                next()
             }
         }
-        Diagnostics.note("space mover: \(window.appName) \(window.id) would not come here")
-        return false
     }
 
     /// Whether macOS answers an app's activation by going to a desktop where it has windows —

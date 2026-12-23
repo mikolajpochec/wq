@@ -108,12 +108,17 @@ final class ToastController {
             hosting = NSHostingView(rootView: view)
             panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize))
             panel.contentView = hosting
+            // Only there to be read: a click goes to what is under it.
+            panel.ignoresMouseEvents = true
         }
     }
 
     private let store: PreferencesStore
     private var bubbles: [Bubble] = []
     private var hideWorkItem: DispatchWorkItem?
+    /// The window the popup is up for, and the pictures it is shown with.
+    private var shownWindow: CGWindowID?
+    private var pictures: [CGWindowID: NSImage] = [:]
     /// Bumped by every show, so a fade-out already under way does not take down a newer popup.
     private var generation = 0
 
@@ -135,6 +140,8 @@ final class ToastController {
     ///     as the icon is held.
     ///   - everywhere: beside every strip on screen rather than only the one in use.
     func show(_ window: ManagedWindow, pinned: Bool = false, everywhere: Bool = false) {
+        // Before any picture is taken, which is slow and would go nowhere.
+        guard store.prefs.toastEnabled, !isSuppressed, !isPrompting else { return }
         // Only where the window is not on screen to look at anyway: hovering an icon and aiming,
         // both of which hold the popup up. Cycling with the keyboard brings the window forward as it
         // goes, so a picture of it would be a picture of what is already there.
@@ -145,9 +152,25 @@ final class ToastController {
                                 knownFrames: Dictionary(mates.compactMap { mate in mate.frame.map { (mate.id, $0) } },
                                                         uniquingKeysWith: { first, _ in first }))
         } : nil
-        let preview = wantsPicture && group == nil ? WindowPreview.image(for: window.id) : nil
-        show(title: window.displayTitle, subtitle: window.appName, beside: window.id,
-             pinned: pinned, everywhere: everywhere, preview: preview, group: group)
+        // The same window again keeps the pictures it is shown with until there are newer ones.
+        if shownWindow != window.id { pictures = [:] }
+        for id in group?.map(\.id) ?? [window.id] {
+            if let recent = WindowPreview.recent(id) { pictures[id] = recent }
+        }
+        let known = pictures
+        show(title: window.displayTitle, subtitle: window.appName, beside: window.id, pinned: pinned,
+             everywhere: everywhere, preview: wantsPicture && group == nil ? known[window.id] : nil,
+             group: group?.map { .init(id: $0.id, image: known[$0.id], frame: $0.frame, isFocus: $0.isFocus) })
+        shownWindow = window.id
+        pictures = known
+        guard wantsPicture else { return }
+        // The name is up at once, and the pictures join it as soon as they are taken.
+        let shown = generation
+        WindowPreview.take(group?.map(\.id) ?? [window.id]) { [weak self] in
+            // Nothing newer is up, and it has not been let go of meanwhile.
+            guard let self, self.generation == shown, self.hideWorkItem == nil else { return }
+            self.show(window, pinned: pinned, everywhere: everywhere)
+        }
     }
 
     /// A popup in the middle of the screen, for something that is not about one window — a group
@@ -175,6 +198,7 @@ final class ToastController {
 
     private func presentCentred(title: String, subtitle: String, autoHide: Bool) {
         generation += 1
+        forgetPictures()
         if bubbles.isEmpty { bubbles.append(Bubble(view: ToastView(title: title, subtitle: subtitle))) }
         guard let bubble = bubbles.first else { return }
         bubble.hosting.rootView = ToastView(title: title, subtitle: subtitle)
@@ -197,6 +221,7 @@ final class ToastController {
               group: [WindowPreview.Tile]? = nil) {
         guard store.prefs.toastEnabled, !isSuppressed, !isPrompting else { return }
         generation += 1
+        forgetPictures()
 
         let side = store.prefs.stripSide
         var anchors: [NSRect?] = [anchorProvider?(windowID)?.frame]
@@ -288,9 +313,16 @@ final class ToastController {
 
     /// Takes the popup down straight away, for when something else is about to take its place.
     func hideNow() {
+        generation += 1
+        forgetPictures()
         hideWorkItem?.cancel()
         hideWorkItem = nil
         bubbles.forEach { $0.panel.orderOut(nil) }
+    }
+
+    private func forgetPictures() {
+        shownWindow = nil
+        pictures = [:]
     }
 
     private func hide() {
@@ -302,7 +334,8 @@ final class ToastController {
             panels.forEach { $0.animator().alphaValue = 0 }
         }, completionHandler: { [weak self] in
             // Shown again while fading: that popup is the one on screen now.
-            guard self?.generation == fading else { return }
+            guard let self, self.generation == fading else { return }
+            self.forgetPictures()
             panels.forEach { $0.orderOut(nil) }
         })
     }

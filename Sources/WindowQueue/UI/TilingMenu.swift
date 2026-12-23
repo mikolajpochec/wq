@@ -37,9 +37,7 @@ struct TilingMenuView: View {
                         .fill(highlight(for: index))
                 )
                 .contentShape(Rectangle())
-                // Like the strip, the panel is never key; a zero-distance drag is what reliably
-                // registers a click in it.
-                .gesture(DragGesture(minimumDistance: 0).onEnded { _ in pick(index) })
+                .onPanelClick { pick(index) }
             }
             Text(hint)
                 .font(.caption2)
@@ -100,6 +98,9 @@ final class TilingMenuController {
     /// Screen rect covering the aimed icons, and the strip's side, to place the menu beside them.
     var anchorProvider: (([CGWindowID]) -> (frame: NSRect, side: StripSide)?)?
 
+    /// Screen rect of the action tiles, when they are up beside the strip too.
+    var obstacleProvider: (() -> NSRect?)?
+
     init(store: PreferencesStore) {
         self.store = store
     }
@@ -159,22 +160,38 @@ final class TilingMenuController {
     }
 
     private func origin(for size: NSSize, ids: [CGWindowID]) -> NSPoint {
-        let margin: CGFloat = 10
         guard let anchor = anchorProvider?(ids) else {
             let visible = NSScreen.main?.visibleFrame ?? .zero
             return NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
         }
         let screen = NSScreen.screens.first { $0.frame.intersects(anchor.frame) } ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? .zero
-        let clampedY = min(max(anchor.frame.midY - size.height / 2, visible.minY + margin),
+        return Self.origin(for: size, beside: anchor.frame, side: anchor.side,
+                           in: screen?.visibleFrame ?? .zero, clearOf: obstacleProvider?())
+    }
+
+    /// Beside the aimed icons, towards the middle of the screen.
+    /// - Parameter obstacle: something already beside the strip, which the menu goes past.
+    static func origin(for size: NSSize, beside anchor: NSRect, side: StripSide, in visible: NSRect,
+                       clearOf obstacle: NSRect?) -> NSPoint {
+        let margin: CGFloat = 10
+        let clampedY = min(max(anchor.midY - size.height / 2, visible.minY + margin),
                            visible.maxY - size.height - margin)
-        let clampedX = min(max(anchor.frame.midX - size.width / 2, visible.minX + margin),
+        let clampedX = min(max(anchor.midX - size.width / 2, visible.minX + margin),
                            visible.maxX - size.width - margin)
-        switch anchor.side {
-        case .left: return NSPoint(x: anchor.frame.maxX + margin, y: clampedY)
-        case .right: return NSPoint(x: anchor.frame.minX - size.width - margin, y: clampedY)
-        case .top: return NSPoint(x: clampedX, y: anchor.frame.minY - size.height - margin)
-        case .bottom: return NSPoint(x: clampedX, y: anchor.frame.maxY + margin)
+        var origin: NSPoint
+        switch side {
+        case .left: origin = NSPoint(x: anchor.maxX + margin, y: clampedY)
+        case .right: origin = NSPoint(x: anchor.minX - size.width - margin, y: clampedY)
+        case .top: origin = NSPoint(x: clampedX, y: anchor.minY - size.height - margin)
+        case .bottom: origin = NSPoint(x: clampedX, y: anchor.maxY + margin)
         }
+        guard let obstacle, NSRect(origin: origin, size: size).intersects(obstacle) else { return origin }
+        switch side {
+        case .left: origin.x = obstacle.maxX + margin
+        case .right: origin.x = obstacle.minX - size.width - margin
+        case .top: origin.y = obstacle.minY - size.height - margin
+        case .bottom: origin.y = obstacle.maxY + margin
+        }
+        return origin
     }
 }

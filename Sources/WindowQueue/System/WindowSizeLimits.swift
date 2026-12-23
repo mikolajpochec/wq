@@ -48,22 +48,33 @@ struct SizeLimits: Equatable {
 
     /// These limits, tightened by what a window showed by landing at `landed` when asked for
     /// `asked`: bigger than asked is as small as it goes, smaller as big.
-    func learning(asked: CGSize, landed: CGSize) -> SizeLimits {
+    /// - Parameter usable: the room on the window's screen. A size that does not go beyond it says
+    ///   how big the screen is, not the window.
+    func learning(asked: CGSize, landed: CGSize, usable: CGSize? = nil) -> SizeLimits {
         var limits = self
         if landed.width > asked.width + 2 {
             limits.min.width = Swift.max(limits.min.width, landed.width)
-        } else if landed.width < asked.width - 2 {
+        } else if landed.width < asked.width - Self.rounding, landed.width < (usable?.width ?? .infinity) - 2 {
             limits.max.width = Swift.min(limits.max.width, landed.width)
         }
         if landed.height > asked.height + 2 {
             limits.min.height = Swift.max(limits.min.height, landed.height)
-        } else if landed.height < asked.height - 2 {
+        } else if landed.height < asked.height - Self.rounding, landed.height < (usable?.height ?? .infinity) - 2 {
             limits.max.height = Swift.min(limits.max.height, landed.height)
         }
         limits.max.width = Swift.max(limits.max.width, limits.min.width)
         limits.max.height = Swift.max(limits.max.height, limits.min.height)
         return limits
     }
+
+    /// Whether landing at `landed` is the app refusing the size, rather than rounding it down.
+    static func isRefusal(asked: CGSize, landed: CGSize) -> Bool {
+        let over = CGSize(width: landed.width - asked.width, height: landed.height - asked.height)
+        return Swift.max(over.width, over.height) > 2 || Swift.min(over.width, over.height) < -rounding
+    }
+
+    /// How far below the size asked for an app may stay by keeping to whole rows and columns of text.
+    static let rounding: CGFloat = 40
 
     private func clamp(_ value: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
         Swift.min(Swift.max(value, low), high)
@@ -96,8 +107,8 @@ struct SizeLimits: Equatable {
                 }
             }
         }
-        if full.width < area.width - 2 { limits.max.width = full.width }
-        if full.height < area.height - 2 { limits.max.height = full.height }
+        if full.width < area.width - rounding { limits.max.width = full.width }
+        if full.height < area.height - rounding { limits.max.height = full.height }
         return limits
     }
 }
@@ -108,6 +119,27 @@ extension CGSize {
     }
 }
 
+/// Limits read off sizes that a window took instead of the ones asked for.
+///
+/// Such a size can be the moment's doing: a sheet that is open, a screen the app has not caught up
+/// with. So a guess serves the layout being made, and is not held against the window for good.
+struct SizeGuesses {
+    private var guesses: [CGWindowID: (limits: SizeLimits, until: Date)] = [:]
+
+    /// - Parameter isProbed: the window showed its real limits when probed; the guess goes sooner.
+    mutating func note(_ limits: SizeLimits, for id: CGWindowID, isProbed: Bool, now: Date) {
+        guesses[id] = (limits, now.addingTimeInterval(isProbed ? 60 : 600))
+    }
+
+    func limits(of id: CGWindowID, now: Date) -> SizeLimits? {
+        guesses[id].flatMap { $0.until > now ? $0.limits : nil }
+    }
+
+    mutating func forget(_ id: CGWindowID) { guesses[id] = nil }
+    mutating func prune(keeping live: Set<CGWindowID>) { guesses = guesses.filter { live.contains($0.key) } }
+    mutating func forgetAll() { guesses = [:] }
+}
+
 /// Learns and remembers each window's `SizeLimits`.
 ///
 /// The Accessibility API has no attribute for a window's minimum, maximum or aspect ratio, but
@@ -116,12 +148,22 @@ extension CGSize {
 /// a frame WindowQueue gave them, and remembered. A window whose size cannot be set at all is
 /// fixed at the size it has.
 enum WindowSizeLimits {
+    /// Read off by probing.
     private static var known: [CGWindowID: SizeLimits] = [:]
+    private static var guesses = SizeGuesses()
     /// Windows that answered no probe: their apps resize later, so they cannot be read.
     private static var unreadable: Set<CGWindowID> = []
     /// When each window was last probed. A window that refuses a frame again soon after has limits
     /// the probe cannot describe; asking again would only flicker it on every tiling.
     private static var probedAt: [CGWindowID: Date] = [:]
+
+    /// Drops what is remembered about windows that are gone.
+    static func prune(keeping live: Set<CGWindowID>) {
+        known = known.filter { live.contains($0.key) }
+        guesses.prune(keeping: live)
+        unreadable.formIntersection(live)
+        probedAt = probedAt.filter { live.contains($0.key) }
+    }
 
     /// What is known about the window without resizing it.
     static func limits(of window: ManagedWindow, element: AXUIElement) -> SizeLimits {
@@ -130,8 +172,15 @@ enum WindowSizeLimits {
            !settable.boolValue, let size = size(of: element) {
             return .fixed(size)
         }
-        return known[window.id] ?? .none
+        return current(window.id)
     }
+
+    private static func current(_ id: CGWindowID) -> SizeLimits {
+        guesses.limits(of: id, now: Date()) ?? known[id] ?? .none
+    }
+
+    /// The displays changed, and what windows took on the old ones says little now.
+    static func displaysChanged() { guesses.forgetAll() }
 
     /// Whether the window answered when probed, or was never probed: where it lands straight
     /// after a frame is set is where it stays.
@@ -171,6 +220,7 @@ enum WindowSizeLimits {
             return nil
         }
         known[window.id] = limits
+        guesses.forget(window.id)
         Diagnostics.note("size limits: \(window.appName) id=\(window.id) min=\(limits.min) max=\(limits.max)"
             + (limits.aspect.map { " aspect=\($0) chrome=\(limits.chrome)" } ?? ""))
         return limits
@@ -181,11 +231,11 @@ enum WindowSizeLimits {
     ///
     /// - Returns: whether that told anything new.
     @discardableResult
-    static func learn(_ window: ManagedWindow, asked: CGSize, landed: CGSize) -> Bool {
-        let before = known[window.id] ?? .none
-        let limits = before.learning(asked: asked, landed: landed)
+    static func learn(_ window: ManagedWindow, asked: CGSize, landed: CGSize, usable: CGSize?) -> Bool {
+        let before = current(window.id)
+        let limits = before.learning(asked: asked, landed: landed, usable: usable)
         guard limits != before else { return false }
-        known[window.id] = limits
+        guesses.note(limits, for: window.id, isProbed: known[window.id] != nil, now: Date())
         Diagnostics.note("size limits: \(window.appName) id=\(window.id) settled at \(landed) for \(asked): "
             + "min=\(limits.min) max=\(limits.max)")
         return true
@@ -429,14 +479,24 @@ enum TileSolver {
         return share(total, ranges: ranges, weights: weights)
     }
 
+    /// The least of a window worth showing.
+    private static let sliver: CGFloat = 80
+
     /// Splits `total` in proportion to the weights as far as each range allows.
     static func share(_ total: CGFloat, ranges: [ClosedRange<CGFloat>], weights: [CGFloat]) -> [CGFloat] {
+        let weightSum = weights.reduce(0, +)
+        // One that is not known to need any room is still a window to be seen.
+        let floors = zip(ranges, weights).map { min(total * $1 / weightSum * 0.6, sliver, $0.upperBound) }
+        let ranges = zip(ranges, floors).map { max($0.lowerBound, $1)...$0.upperBound }
         let lows = ranges.map(\.lowerBound)
         let highs = ranges.map(\.upperBound)
         let lowSum = lows.reduce(0, +)
-        // Not enough room for everyone's minimum: shrink them all alike and let the windows overlap.
+        // Not enough room for everyone's minimum. What they need beyond the least worth showing shrinks
+        // alike, and the windows overlap.
         if lowSum >= total {
-            return lowSum > 0 ? lows.map { $0 * total / lowSum } : weights.map { _ in total / CGFloat(weights.count) }
+            let floorSum = floors.reduce(0, +)
+            guard lowSum > floorSum else { return weights.map { _ in total / CGFloat(weights.count) } }
+            return zip(lows, floors).map { $1 + ($0 - $1) * (total - floorSum) / (lowSum - floorSum) }
         }
         // More room than all can use: hand out the rest evenly; the windows are centred in it.
         let highSum = highs.reduce(0, +)
@@ -444,7 +504,6 @@ enum TileSolver {
             let spare = (total - highSum) / CGFloat(ranges.count)
             return highs.map { $0 + spare }
         }
-        let weightSum = weights.reduce(0, +)
         func sizes(_ scale: CGFloat) -> [CGFloat] {
             zip(ranges, weights).map { min(max($1 / weightSum * scale, $0.lowerBound), $0.upperBound) }
         }

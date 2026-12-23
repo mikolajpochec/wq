@@ -33,6 +33,11 @@ enum LauncherApp: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+extension LauncherApp {
+    /// The apps whose panel takes the keyboard without coming to the front, and closes without it.
+    static let bundleIDs: Set<String> = ["com.apple.Spotlight", "com.raycast.macos", "com.runningwithcrayons.Alfred"]
+}
+
 /// Opening the things macOS has no API for: the launcher and Mission Control.
 enum SystemLaunchers {
     /// Opens the chosen launcher, falling back to Spotlight when the app is not installed.

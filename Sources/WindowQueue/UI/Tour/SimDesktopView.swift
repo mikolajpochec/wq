@@ -9,8 +9,13 @@ struct SimDesktopView: View {
     var onClick: ((Int) -> Void)?
     /// The user started dragging an icon, which takes the desktop over from a preview.
     var onDragStart: (() -> Void)?
+    /// The user's own invisible strip setting shows here, for the Setup page's preview. Elsewhere
+    /// the strip starts out visible, since the tips are about using it and about hiding it.
+    var showsStripSetting = false
     /// Square for the README's GIFs, which can't have transparent corners and stay small.
     var cornerRadius: CGFloat = 12
+
+    var stripHidden: Bool { (showsStripSetting && prefs.invisibleStrip) || sim.stripHidden }
 
     static let size = CGSize(width: 600, height: 400)
     /// The frame drawn in: by default `size`; a wider, lower one suits a desk of several monitors
@@ -41,7 +46,8 @@ struct SimDesktopView: View {
     }
 
     private func screen(_ monitor: Int) -> some View {
-        SimScreenView(sim: sim, prefs: prefs, monitor: monitor, onClick: onClick, onDragStart: onDragStart)
+        SimScreenView(sim: sim, prefs: prefs, monitor: monitor, stripHidden: stripHidden,
+                      onClick: onClick, onDragStart: onDragStart)
     }
 
     /// Two or three monitors on a desk, each its own screen at a smaller scale.
@@ -110,6 +116,7 @@ struct SimScreenView: View {
     @ObservedObject var sim: TourSim
     let prefs: Preferences
     let monitor: Int
+    let stripHidden: Bool
     var onClick: ((Int) -> Void)?
     var onDragStart: (() -> Void)?
 
@@ -122,7 +129,6 @@ struct SimScreenView: View {
 
     private var side: StripSide { prefs.stripSide }
     private var isFocused: Bool { sim.focusedMonitor == monitor }
-    private var stripHidden: Bool { prefs.invisibleStrip || sim.stripHidden }
     private var stripShown: Bool { !stripHidden || (sim.aiming && isFocused) }
 
     /// What windows may cover: the screen less the menu bar and the strip's band.
@@ -288,7 +294,7 @@ struct SimScreenView: View {
         if let launcher = sim.launcher {
             HStack(spacing: 8) {
                 Image(systemName: "sparkle.magnifyingglass").foregroundStyle(.secondary)
-                Text("\(launcher.text) — search apps and commands").foregroundStyle(.secondary)
+                Text("\(launcher.text), search apps and commands").foregroundStyle(.secondary)
                 Spacer()
             }
             .font(.system(size: 13))

@@ -17,9 +17,9 @@ struct QuickMarksSection: View {
             if marks.marks.isEmpty {
                 Text("No keys bound yet.").foregroundStyle(.secondary)
             }
-            ForEach(marks.marks.sorted { $0.key < $1.key }, id: \.key) { keyCode, mark in
+            ForEach(marks.marks.sorted { Self.name($0.key).localizedStandardCompare(Self.name($1.key)) == .orderedAscending }, id: \.key) { keyCode, mark in
                 HStack {
-                    Text(KeyCombo.keyName(for: UInt32(keyCode)))
+                    Text(Self.name(keyCode))
                         .frame(width: 60, alignment: .leading)
                         .font(.system(.body, design: .monospaced))
                     Text(mark.title).lineLimit(1).truncationMode(.tail)
@@ -39,6 +39,8 @@ struct QuickMarksSection: View {
             }
         }
     }
+
+    private static func name(_ keyCode: Int) -> String { KeyCombo.keyName(for: UInt32(keyCode)) }
 
     private func keys(_ action: HotkeyAction) -> String {
         store.prefs.combo(for: action).displayString

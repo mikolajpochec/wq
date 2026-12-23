@@ -4,6 +4,27 @@ import ApplicationServices
 /// Gates startup on the Accessibility (TCC) permission, which every AX call here needs.
 final class Permissions {
     private var timer: Timer?
+    private var watchTimer: Timer?
+    private let check: () -> Bool
+
+    init(check: @escaping () -> Bool = AXIsProcessTrusted) {
+        self.check = check
+    }
+
+    /// Tells when access is taken away while the app runs, and when it is given back.
+    func watch(every interval: TimeInterval = 2, onChange: @escaping (Bool) -> Void) {
+        var last = check()
+        watchTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [check] _ in
+            let now = check()
+            guard now != last else { return }
+            last = now
+            onChange(now)
+        }
+        timer.tolerance = interval / 4
+        RunLoop.main.add(timer, forMode: .common)
+        watchTimer = timer
+    }
 
     var isTrusted: Bool { AXIsProcessTrusted() }
 

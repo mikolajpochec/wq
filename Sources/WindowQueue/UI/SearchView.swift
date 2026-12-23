@@ -1,22 +1,45 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// What the search panel is showing: the query, the ranked results and the highlighted row.
 final class SearchState: ObservableObject {
     @Published var query = "" {
-        didSet { highlighted = 0 }
+        didSet {
+            results = matches()
+            highlighted = 0
+        }
     }
-    @Published var highlighted = 0
+    @Published private(set) var highlighted = 0
+    /// What the list shows and Return picks from, one and the same.
+    @Published private(set) var results: [ManagedWindow] = []
 
     private let model: WindowQueueModel
+    private var cancellable: AnyCancellable?
 
     init(model: WindowQueueModel) {
         self.model = model
+        results = matches()
+        // Windows open and close while the finder is up.
+        cancellable = model.$windows
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
+    }
+
+    /// Follows the queue, with the highlight staying on its window, or its place when that is gone.
+    private func refresh() {
+        let current = highlightedWindow?.id
+        let fresh = matches()
+        guard fresh != results else { return }
+        results = fresh
+        let place = fresh.firstIndex { $0.id == current } ?? max(0, min(highlighted, fresh.count - 1))
+        if place != highlighted { highlighted = place }
     }
 
     /// Search deliberately ignores the "current workspace only" scope: a finder that hides most of
     /// the windows is not worth opening.
-    var results: [ManagedWindow] {
+    private func matches() -> [ManagedWindow] {
         let windows = model.windows
         guard !query.isEmpty else { return windows }
 
@@ -31,9 +54,7 @@ final class SearchState: ObservableObject {
     }
 
     var highlightedWindow: ManagedWindow? {
-        let results = results
-        guard results.indices.contains(highlighted) else { return results.first }
-        return results[highlighted]
+        results.indices.contains(highlighted) ? results[highlighted] : results.first
     }
 
     func moveHighlight(by delta: Int) {
@@ -91,6 +112,8 @@ struct SearchView: View {
                 .font(.system(size: 19))
                 .foregroundStyle(state.query.isEmpty ? .secondary : .primary)
                 .lineLimit(1)
+                // The end is where the typing is.
+                .truncationMode(.head)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
@@ -98,8 +121,6 @@ struct SearchView: View {
     }
 
     private var results: some View {
-        // Read once per render: `results` is computed, and evaluating it separately for the rows,
-        // the highlight and the height invites the three to disagree.
         let windows = state.results
 
         return ScrollViewReader { proxy in
@@ -145,5 +166,7 @@ struct SearchView: View {
         .frame(height: Self.rowHeight)
         .background(isHighlighted ? Color.accentColor.opacity(0.25) : .clear)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isHighlighted ? [.isButton, .isSelected] : .isButton)
     }
 }

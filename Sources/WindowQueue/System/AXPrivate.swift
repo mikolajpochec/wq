@@ -69,6 +69,8 @@ enum AXPrivate {
     /// the main thread.
     static func windowElement(pid: pid_t, id: CGWindowID) -> AXUIElement? {
         let app = application(pid)
+        // A stuck app would let every one of the small calls below time out, over a minute in all.
+        guard AnswerCheck.question(pid) != .cannotComplete else { return nil }
         if let listed = app.attribute(kAXWindowsAttribute, as: [AXUIElement].self)?
             .first(where: { windowID(of: $0) == id }) {
             return listed

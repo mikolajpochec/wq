@@ -211,6 +211,154 @@ final class TourSimTests: XCTestCase {
         XCTAssertFalse(sim.selected.map(aimed.contains) ?? false)
     }
 
+    /// Groups the first `count` windows and locks cycling to them.
+    private func lockGroup(_ sim: TourSim, of count: Int) {
+        sim.superTap(symbol: "⌥")
+        for _ in 1..<count { press(sim, kVK_DownArrow, .shift) }
+        press(sim, kVK_ANSI_G)
+        sim.perform(.toggleGroupLock)
+    }
+
+    func testClosingAWindowTakesItOutOfItsLockedGroup() throws {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        lockGroup(sim, of: 3)
+        let group = try XCTUnwrap(sim.lockedGroup)
+        sim.click(SimWindow.notes.id)
+        sim.perform(.closeWindow)
+        XCTAssertEqual(sim.members(group), [1, 3])
+        XCTAssertEqual(sim.lockedGroup, group, "two are left, so it is still a group")
+        for _ in 0..<4 {
+            sim.perform(.cycleNext)
+            XCTAssertNotEqual(sim.selected, SimWindow.notes.id, "a closed window is not cycled to")
+        }
+    }
+
+    func testAGroupLeftWithOneWindowDissolvesAndUnlocks() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        lockGroup(sim, of: 2)
+        sim.perform(.closeWindow)
+        XCTAssertTrue(sim.groups.isEmpty)
+        XCTAssertNil(sim.lockedGroup)
+        XCTAssertEqual(sim.entries, [.window(2), .window(3), .window(4)])
+        sim.click(SimWindow.notes.id)
+        sim.perform(.cycleNext)
+        XCTAssertEqual(sim.selected, SimWindow.terminal.id, "cycling goes past what was the group")
+    }
+
+    func testClosingAnAimedGroupLeavesNoGroup() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        lockGroup(sim, of: 2)
+        sim.superTap(symbol: "⌥")
+        press(sim, kVK_ANSI_Q)
+        XCTAssertEqual(sim.closed, [1, 2])
+        XCTAssertTrue(sim.groups.isEmpty)
+        XCTAssertNil(sim.lockedGroup)
+    }
+
+    // MARK: - Declutter
+
+    private let desk = CGRect(x: 0, y: 0, width: 600, height: 400)
+
+    func testDeclutteredWindowsStayWhenOneMovesAlongTheQueue() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        sim.perform(.declutter)
+        let placed = sim.frames(in: desk)
+        sim.perform(.moveRight)
+        XCTAssertEqual(sim.queue, [2, 1, 3, 4])
+        XCTAssertEqual(sim.frames(in: desk), placed)
+        sim.beginDrag(SimWindow.mail.id)
+        sim.drag(to: -3)
+        sim.endDrag()
+        XCTAssertEqual(sim.frames(in: desk), placed, "nor when an icon is dragged")
+        sim.perform(.declutter)
+        XCTAssertNotEqual(sim.frames(in: desk), placed, "decluttering again goes by the new order")
+    }
+
+    func testDeclutteredWindowsStayWhenOneIsMaximizedAndComeBack() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        sim.perform(.declutter)
+        let placed = sim.frames(in: desk)
+        sim.perform(.maximizeWindow)
+        var now = sim.frames(in: desk)
+        XCTAssertGreaterThan(now[1]?.width ?? 0, 590)
+        now[1] = placed[1]
+        XCTAssertEqual(now, placed, "only the maximized one changed")
+        sim.perform(.toggleMaximize)
+        sim.perform(.toggleMaximize)
+        XCTAssertEqual(sim.frames(in: desk), placed, "back where it was before")
+    }
+
+    func testDeclutteredWindowsStayWhenOthersLeave() {
+        let sim = TourSim()
+        sim.animated = false
+        sim.reset(SimSetup(windows: [.safari, .notes, .terminal, .mail], spaceCount: 2))
+        sim.perform(.declutter)
+        let placed = sim.frames(in: desk)
+        sim.perform(.closeWindow)
+        XCTAssertEqual(sim.frames(in: desk), placed.filter { $0.key != 1 }, "one closed")
+        sim.click(SimWindow.notes.id)
+        sim.perform(.moveToSpace2)
+        sim.perform(.space1)
+        XCTAssertEqual(sim.frames(in: desk), placed.filter { $0.key > 2 }, "one gone to another workspace")
+    }
+
+    func testDeclutterPlacesOnlyTheWindowsOnShow() {
+        let sim = TourSim()
+        sim.animated = false
+        sim.reset(SimSetup(windows: [.safari, .notes, .terminal, .mail], spaces: [3: 2, 4: 2], spaceCount: 2))
+        sim.perform(.space2)
+        let untouched = sim.frames(in: desk)
+        sim.perform(.space1)
+        sim.perform(.declutter)
+        let placed = sim.frames(in: desk)
+        sim.perform(.space2)
+        XCTAssertEqual(sim.frames(in: desk), untouched)
+        sim.perform(.declutter)
+        sim.perform(.space1)
+        XCTAssertEqual(sim.frames(in: desk), placed, "decluttering one workspace leaves the other's windows")
+    }
+
+    func testTilingSomeDeclutteredWindowsLeavesTheRest() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        sim.perform(.declutter)
+        let placed = sim.frames(in: desk)
+        sim.superTap(symbol: "⌥")
+        press(sim, kVK_DownArrow, .shift)
+        press(sim, kVK_RightArrow)
+        press(sim, kVK_Return)
+        XCTAssertEqual(sim.tiled, [1, 2])
+        let now = sim.frames(in: desk)
+        XCTAssertNotEqual(now[1], placed[1])
+        XCTAssertEqual(now[3], placed[3])
+        XCTAssertEqual(now[4], placed[4])
+    }
+
+    func testKeepingASizeAfterDeclutterMovesNothing() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        sim.perform(.declutter)
+        let placed = sim.frames(in: desk)
+        sim.perform(.maximizeWindow)
+        press(sim, kVK_ANSI_S, [.option, .control])
+        press(sim, kVK_ANSI_W)
+        XCTAssertEqual(sim.frames(in: desk).filter { $0.key != 1 }, placed.filter { $0.key != 1 })
+    }
+
+    // MARK: - The invisible strip setting
+
+    func testTheInvisibleStripSettingShowsOnlyWhereAskedFor() {
+        let sim = sim([.safari, .notes])
+        var prefs = prefs
+        prefs.invisibleStrip = true
+        XCTAssertFalse(SimDesktopView(sim: sim, prefs: prefs).stripHidden, "the tips need a strip to use")
+        XCTAssertTrue(SimDesktopView(sim: sim, prefs: prefs, showsStripSetting: true).stripHidden)
+        sim.perform(.toggleInvisibleStrip)
+        XCTAssertTrue(SimDesktopView(sim: sim, prefs: prefs).stripHidden, "the shortcut hides it, as its tip says")
+        sim.perform(.toggleInvisibleStrip)
+        XCTAssertFalse(SimDesktopView(sim: sim, prefs: prefs).stripHidden)
+        prefs.invisibleStrip = false
+        XCTAssertFalse(SimDesktopView(sim: sim, prefs: prefs, showsStripSetting: true).stripHidden)
+    }
+
     func testTheTourIsForNewUsersOnly() throws {
         XCTAssertFalse(Preferences().onboardingCompleted)
         let older = try JSONDecoder().decode(Preferences.self, from: Data("{}".utf8))
@@ -384,6 +532,30 @@ final class TourModelTests: XCTestCase {
             moved.fulfill()
         }
         wait(for: [moved], timeout: 4)
+    }
+
+    func testStartingTheTourAnewStartsTheTipsAnew() throws {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.start(scheduled: false)
+        model.show(.tips, scheduled: false)
+        let index = try XCTUnwrap(model.tips.firstIndex { $0.id == "declutter" })
+        model.showTip(index, scheduled: false)
+        model.finishDemo()
+        model.run(.action(.declutter))
+        let ticked = expectation(description: "ticked")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ticked.fulfill() }
+        wait(for: [ticked], timeout: 2)
+        XCTAssertEqual(model.finishedTips, ["declutter"])
+        XCTAssertNotEqual(model.nextTipIndex(after: index - 1), index)
+
+        model.show(.welcome, scheduled: false)
+        XCTAssertEqual(model.finishedTips, ["declutter"], "turning the pages back keeps the ticks")
+        model.stop()
+        model.start(scheduled: false)
+        XCTAssertEqual(model.page, .welcome)
+        XCTAssertEqual(model.finishedTips, [])
+        XCTAssertEqual(model.nextTipIndex(after: index - 1), index, "the tour moves on to it by itself again")
     }
 
     func testAKeyPressedRightAfterATipIsDoneCountsForTheNextTip() throws {

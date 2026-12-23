@@ -11,11 +11,24 @@ enum WindowCloser {
     private static let maxAttempts = 12
     private static let retryInterval: TimeInterval = 0.12
 
-    static func close(_ window: ManagedWindow, workspaceIndex: Int?, siblingCount: Int) {
-        if press(closeButton(of: window.element)) { return }
+    /// - Parameter mayGo: whether the user can still be taken to the window, asked only if need be.
+    static func close(_ window: ManagedWindow, workspaceIndex: Int?, siblingCount: Int, mayGo: () -> Bool) {
+        // A remembered element can end up standing for another tab of the window; pressing its button
+        // then would close the wrong one.
+        if let element = window.element, AXPrivate.windowID(of: element) == window.id,
+           press(closeButton(of: element)) { return }
+        guard mayGo() else {
+            Diagnostics.note("close \(window.id): gone already, or the user is elsewhere by now")
+            return
+        }
 
         WindowFocuser.focus(window, workspaceIndex: workspaceIndex, siblingCount: siblingCount)
         retry(window, siblingCount: siblingCount, attempt: 0)
+    }
+
+    /// Whether to go to a window that cannot be closed from here. Looking for it may have taken a while.
+    static func mayGo(exists: Bool, isMinimized: Bool, userMovedOn: Bool) -> Bool {
+        (exists || isMinimized) && !userMovedOn
     }
 
     private static func closeButton(of element: AXUIElement?) -> AXUIElement? {
@@ -45,8 +58,7 @@ enum WindowCloser {
             // or the app has no other window it could be.
             if attempt == maxAttempts - 1,
                RunningApps.frontmostPID == window.pid {
-                let focused = appElement.attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
-                    .flatMap(AXPrivate.windowID(of:))
+                let focused = FocusedWindow.keyboardTarget(of: appElement)
                 if focused == window.id || (focused == nil && siblingCount <= 1) {
                     sendCloseShortcut()
                 } else {

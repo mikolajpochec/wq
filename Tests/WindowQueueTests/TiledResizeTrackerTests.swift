@@ -17,7 +17,9 @@ final class SimDesktop: TiledResizeHost {
     }
 
     let area: NSRect
-    let gap: CGFloat
+    var gap: CGFloat
+    var fullscreen: Set<CGWindowID> = []
+    func isInMacOSFullscreen(_ id: CGWindowID) -> Bool { fullscreen.contains(id) }
     var windows: [CGWindowID: Window] = [:]
     var groups: [Int: [CGWindowID]] = [:]
     var placed: [CGWindowID: NSRect] = [:]
@@ -70,6 +72,8 @@ final class SimDesktop: TiledResizeHost {
 
     var isMouseDown: Bool { mouse }
     var mouseReleasedAt: Date { releasedAt }
+    var pressedAt: NSPoint?
+    var mousePressedAt: NSPoint? { pressedAt }
     var now: Date { clock }
     var innerGap: CGFloat { gap }
 
@@ -168,6 +172,8 @@ final class SimDesktop: TiledResizeHost {
     func drag(_ id: CGWindowID, _ edges: [Edge], through offsets: [CGFloat], pause: TimeInterval = 0,
               release: Bool = true, slip: Bool = false) {
         guard let start = windows[id]?.frame else { return XCTFail("no window \(id)") }
+        pressedAt = NSPoint(x: edges.contains(.left) ? start.minX : edges.contains(.right) ? start.maxX : start.midX,
+                            y: edges.contains(.bottom) ? start.minY : edges.contains(.top) ? start.maxY : start.midY)
         mouse = true
         advance(0.02)
         // Where the held edges are, without any slip; WindowQueue moving the window resets it.
@@ -219,6 +225,7 @@ final class SimDesktop: TiledResizeHost {
     /// The user drags the window by its title bar.
     func move(_ id: CGWindowID, by offset: NSPoint) {
         guard let frame = windows[id]?.frame else { return }
+        pressedAt = NSPoint(x: frame.midX, y: frame.maxY - 12)
         mouse = true
         set(id, frame.offsetBy(dx: offset.x, dy: offset.y))
         advance(0.05)
@@ -785,5 +792,39 @@ final class TiledResizeFuzzReplayTests: XCTestCase {
             throw XCTSkip("set SEED to replay a fuzz round")
         }
         print("REPLAY", TiledResizeTrackerHardTests().fuzzRound(seed: seed) ?? "ok")
+    }
+}
+
+/// Drags that begin while the tiler's own changes are still being ignored, and windows leaving during one.
+final class TiledDragEdgeTests: XCTestCase {
+    private func pair(settle: Bool) -> SimDesktop {
+        let desk = SimDesktop()
+        desk.tile(layout: TileLayout.options(for: 2).first { $0.name == "Side by side" }!, settle: settle)
+        return desk
+    }
+
+    func testAnEarlyDragHeldPastTheWaitStillSettles() {
+        let desk = pair(settle: false)
+        desk.advance(1)
+        desk.drag(1, [.right], through: Array(stride(from: 10, through: 300, by: 10)), release: false)
+        desk.advance(1.5)
+        desk.mouse = false
+        desk.advance(5)
+        XCTAssertTrue(desk.overlaps().isEmpty, "\(desk.f(1)) \(desk.f(2))")
+        XCTAssertEqual(desk.f(2).minX - desk.f(1).maxX, 10, accuracy: 1)
+    }
+
+    func testAWindowThatLeftDuringADragStaysWhereItWent() {
+        let desk = pair(settle: true)
+        desk.drag(1, [.right], through: [20, 40], release: false)
+        desk.tracker.forget([2])
+        desk.tracker.forget([1])
+        desk.groups[1] = nil
+        let gone = NSRect(x: 100, y: 100, width: 500, height: 500)
+        desk.windows[2]!.frame = gone
+        desk.mouse = false
+        desk.advance(3)
+        XCTAssertEqual(desk.f(2), gone)
+        XCTAssertTrue(desk.tracker.cells.isEmpty)
     }
 }

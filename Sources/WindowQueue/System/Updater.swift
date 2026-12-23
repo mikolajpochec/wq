@@ -129,10 +129,22 @@ final class Updater: ObservableObject {
               info?["CFBundleShortVersionString"] as? String == version else {
             return .failure(Failure(message: "The download isn't WindowQueue \(version)."))
         }
+        let minimum = info?["LSMinimumSystemVersion"] as? String
+        guard runs(on: ProcessInfo.processInfo.operatingSystemVersion, minimum: minimum) else {
+            return .failure(Failure(message: "WindowQueue \(version) needs macOS \(minimum ?? "") or newer."))
+        }
         guard isTrusted(app) else {
             return .failure(Failure(message: "The download isn't signed by WindowQueue's developer, so it wasn't installed."))
         }
         return .success(app)
+    }
+
+    /// Whether an app that asks for at least that macOS opens on this one.
+    static func runs(on system: OperatingSystemVersion, minimum: String?) -> Bool {
+        guard let minimum else { return true }
+        let wanted = minimum.split(separator: ".").map { Int($0) ?? 0 }
+        let here = [system.majorVersion, system.minorVersion, system.patchVersion]
+        return !here.lexicographicallyPrecedes(wanted + Array(repeating: 0, count: max(0, 3 - wanted.count)))
     }
 
     /// Whether the app at `url` is intact and signed like the releases, or like this copy.
@@ -157,25 +169,36 @@ final class Updater: ObservableObject {
         return requirements.contains { SecStaticCodeCheckValidity(code, flags, $0) == errSecSuccess }
     }
 
+    /// How long WindowQueue is given to quit, in tenths of a second.
+    private static let quitTries = 300
+
+    /// Swaps the new app in once WindowQueue has quit: `pid new target backup tries`. If it does not
+    /// quit, nothing is touched: it goes on running, and the update can be installed another time.
+    static let swapScript = """
+        pid="$1"; new="$2"; target="$3"; backup="$4"; tries="$5"
+        while kill -0 "$pid" 2>/dev/null; do
+            tries=$((tries - 1))
+            if [ "$tries" -lt 0 ]; then rm -rf "$(dirname "$new")"; exit 1; fi
+            sleep 0.1
+        done
+        if mv "$target" "$backup"; then
+            if mv "$new" "$target"; then rm -rf "$backup"; else mv "$backup" "$target"; fi
+        fi
+        xattr -dr com.apple.quarantine "$target" 2>/dev/null
+        open "$target"
+        # With no app in place the one moved aside is the only copy, so it stays.
+        if [ -e "$target" ]; then rm -rf "$(dirname "$new")"; fi
+        """
+
     /// Hands the swap to a shell that outlives this process: it waits for WindowQueue to quit,
     /// moves the new app into place (putting the old one back if that fails) and opens it.
     private func swapAndRelaunch(with app: URL) {
         let target = Bundle.main.bundleURL
         let backup = app.deletingLastPathComponent().appendingPathComponent("\(Self.appName)-previous.app")
-        let script = """
-            pid="$1"; new="$2"; target="$3"; backup="$4"
-            for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-            if mv "$target" "$backup"; then
-                if mv "$new" "$target"; then rm -rf "$backup"; else mv "$backup" "$target"; fi
-            fi
-            xattr -dr com.apple.quarantine "$target" 2>/dev/null
-            open "$target"
-            rm -rf "$(dirname "$new")"
-            """
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-        shell.arguments = ["-c", script, "sh", "\(ProcessInfo.processInfo.processIdentifier)",
-                           app.path, target.path, backup.path]
+        shell.arguments = ["-c", Self.swapScript, "sh", "\(ProcessInfo.processInfo.processIdentifier)",
+                           app.path, target.path, backup.path, "\(Self.quitTries)"]
         shell.standardInput = FileHandle.nullDevice
         shell.standardOutput = FileHandle.nullDevice
         shell.standardError = FileHandle.nullDevice
@@ -185,6 +208,12 @@ final class Updater: ObservableObject {
             return fail("Couldn't start the installer.")
         }
         Diagnostics.note("update: installing \(app.path) over \(target.path), relaunching")
-        NSApp.terminate(nil)
+        // From the run loop, not from the main queue this may be running on: quitting can wait for a
+        // recording to be finished, and that wait would hold up the queue the answer comes on.
+        RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
+        // Only gets to run if quitting was held up for good; the script has given up by then too.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(Self.quitTries) / 10 + 2) { [weak self] in
+            self?.fail("WindowQueue couldn't quit to install the update.")
+        }
     }
 }

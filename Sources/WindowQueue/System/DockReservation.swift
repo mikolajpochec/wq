@@ -85,6 +85,7 @@ final class DockReservation {
         update()
         // The Dock rewrites its rect whenever its geometry changes; notice and take the edge back.
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.update() }
+        timer?.tolerance = 0.5
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in self?.update() }
     }
@@ -172,6 +173,12 @@ final class DockReservation {
 
     // MARK: - Rects
 
+    /// The menu bar's height, out of the room the screen says is taken at its top. With the strip up
+    /// there, that room can already count the strip's own.
+    static func menuBarHeight(takenAtTop: Double, gap: Double, side: StripSide, thinnest: Double) -> Double {
+        side == .top && takenAtTop - gap >= thinnest - 0.5 ? takenAtTop - gap : takenAtTop
+    }
+
     private func wantedRect() -> DockRect? {
         let prefs = store.prefs
         guard prefs.reserveScreenSpace, prefs.stripDisplay != .hidden, !prefs.invisibleStrip,
@@ -181,7 +188,9 @@ final class DockReservation {
 
         let gap = Double(StripMetrics.reservedWidth(for: prefs))
         // Global coordinates with the origin at the top left of the menu bar screen.
-        let menuBarHeight = Double(screen.frame.maxY - screen.visibleFrame.maxY)
+        let menuBarHeight = Self.menuBarHeight(takenAtTop: Double(screen.frame.maxY - screen.visibleFrame.maxY),
+                                               gap: gap, side: prefs.stripSide,
+                                               thinnest: Double(NSStatusBar.system.thickness))
         let width = Double(screen.frame.width)
         let height = Double(screen.frame.height)
         let rect: (x: Double, y: Double, width: Double, height: Double)
@@ -196,9 +205,8 @@ final class DockReservation {
                         orientation: Self.orientation(for: prefs.stripSide))
     }
 
-    /// A left or right rect with the shown reason — which the Dock itself never writes while hidden.
+    /// A Dock that hides itself never reports being shown, so a "shown" rect then is ours.
     private func looksLikeOurs(_ rect: DockRect) -> Bool {
-        // A shown Dock never reports itself while auto-hide is on, so a "shown" rect then is ours.
         rect.reason == Self.shownReason && (autoHideEnabled?() ?? false)
     }
 

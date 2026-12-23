@@ -15,6 +15,13 @@ final class WindowBorderController {
 
     static let borderWidth: CGFloat = 3
 
+    /// At least the corner of a macOS window (Liquid Glass rounded them more, more still with a
+    /// toolbar): a corner tighter than the window's would poke out past it.
+    static let windowCorner: CGFloat = {
+        if #available(macOS 26, *) { return 24 }
+        return 10
+    }()
+
     private let marks: WindowMarks
     private let isEnabled: () -> Bool
     private var borders: [CGWindowID: BorderWindow] = [:]
@@ -33,6 +40,32 @@ final class WindowBorderController {
             .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .sink { [weak self] _ in self?.noteActivity() }
+            .store(in: &cancellables)
+    }
+
+    /// How long until the next look: often while windows are being moved about, seldom otherwise.
+    static func pollInterval(sinceActivity: TimeInterval) -> TimeInterval {
+        sinceActivity < 2 ? 0.1 : 0.5
+    }
+
+    private var lastActivity = Date.distantPast
+
+    /// Windows are being moved, resized or brought forward: keep up with them for a while.
+    func noteActivity() {
+        let wasIdle = Self.pollInterval(sinceActivity: -lastActivity.timeIntervalSinceNow) > 0.1
+        lastActivity = Date()
+        if wasIdle, timer != nil { refresh() }
+    }
+
+    private var ticks = 0
+
+    private func tick() {
+        ticks += 1
+        let every = Int((Self.pollInterval(sinceActivity: -lastActivity.timeIntervalSinceNow) / 0.1).rounded())
+        if ticks % every == 0 { refresh() }
     }
 
     /// The windows that get something drawn round them.
@@ -47,7 +80,7 @@ final class WindowBorderController {
             timer?.invalidate()
             timer = nil
         } else if timer == nil {
-            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.refresh() }
+            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
         }
@@ -150,12 +183,7 @@ private final class BorderView: NSView {
     var tint: WindowTint?
     var name: String?
 
-    /// At least the corner of a macOS window (Liquid Glass rounded them more, more still with a
-    /// toolbar): a corner tighter than the window's would poke out past it.
-    private let windowCorner: CGFloat = {
-        if #available(macOS 26, *) { return 24 }
-        return 10
-    }()
+    private let windowCorner = WindowBorderController.windowCorner
 
     override func draw(_ dirtyRect: NSRect) {
         let width = WindowBorderController.borderWidth

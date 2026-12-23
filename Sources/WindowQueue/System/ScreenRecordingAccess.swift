@@ -9,6 +9,17 @@ import CoreGraphics
 enum ScreenRecordingAccess {
     static var isGranted: Bool { CGPreflightScreenCaptureAccess() }
 
+    /// The same as of a few seconds ago at most, for what asks often. The question takes milliseconds.
+    /// Main thread only.
+    static var wasGranted: Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastAnswer, now - last.at < 5 { return last.isGranted }
+        let answer = isGranted
+        lastAnswer = (answer, now)
+        return answer
+    }
+    private static var lastAnswer: (isGranted: Bool, at: TimeInterval)?
+
     /// Triggers the system prompt. macOS only shows it once per app identity; afterwards the user
     /// has to flip the switch in System Settings themselves.
     @discardableResult

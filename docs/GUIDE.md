@@ -46,6 +46,11 @@ always-on-top strip showing that list, and workspace switching by number.
 - `⌥R` opens the **launcher** — Spotlight, Raycast or Alfred, whichever Settings names — and `⌥W`
   opens **Mission Control**. In aiming mode they are `R` and `W`, and the mode steps aside first so
   the launcher has the keyboard.
+- **Commands** of your own: a shortcut that runs a shell command, such as `⌥↩` opening a new terminal
+  window with `open -na Ghostty`. Add them in Settings › Shortcuts › Commands, or by hand in
+  `~/.config/windowqueue/commands.json` (`$XDG_CONFIG_HOME` is honoured), which is picked up as soon
+  as it is saved. Write `super` for the super key: `{ "commands": [ { "keys": "super+Return",
+  "name": "New terminal", "run": "open -na Ghostty" } ] }`.
 - `⌥Space` opens a **window finder**: type to narrow the queue by application or title, arrows to
   pick, Return to focus. Like aiming mode it takes the keyboard without taking focus.
 - `⌥M` maximizes the selected window to the screen less the strip, and leaves everything else alone.
@@ -82,10 +87,10 @@ always-on-top strip showing that list, and workspace switching by number.
 - `⌥1` … `⌥9` switch workspace, and `⌥0` goes to the nearest empty one on the same monitor (the later
   one when two are as near).
 - `⌥⇧1` … `⌥⇧9` move the selected window (or every aimed window) to that workspace, and take you
-  there with it. macOS only lets another app move windows a whole application at a time, so a window
-  whose app has windows on other workspaces is carried the way a person would: held by its title bar
-  while the desktop changes. (A minimized window is no way round it: macOS 26 restores it to the
-  desktop it came from.)
+  there with it. Up to macOS 27.2 the window simply goes there on its own, in a few milliseconds. Where
+  macOS refuses that (27.3 is reported to), only a whole application can be moved at once, so a window whose
+  app has windows on other workspaces is carried along by the Dock while the desktop changes. If that
+  fails too, WindowQueue holds it by its title bar, as a person would.
 - Option is the "super" key by default; the super key and every individual shortcut are remappable.
   No default takes A, C, E, L, N, O, S, X or Z, which Option turns into ą ć ę ł ń ó ś ź ż on the
   Polish Pro layout.

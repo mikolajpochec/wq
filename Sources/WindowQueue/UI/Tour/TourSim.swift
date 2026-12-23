@@ -78,6 +78,15 @@ final class TourSim: ObservableObject {
         case group(Int)
     }
 
+    /// What one declutter did on one monitor. Its frames follow from the queue order and the
+    /// preferred sizes of that moment, so later changes to either don't move the windows.
+    private struct Arrangement {
+        let order: [Int]
+        var preferred: [Int: PreferredSize]
+        /// The windows still where it put them.
+        var ids: Set<Int>
+    }
+
     struct Flash: Equatable {
         let id: Int
         let text: String
@@ -126,7 +135,7 @@ final class TourSim: ObservableObject {
     @Published private(set) var monitorFrame: Mark?
     @Published private(set) var recording: Int?
     @Published private(set) var stripHidden = false
-    @Published private(set) var decluttered = false
+    @Published private var arrangements: [Arrangement] = []
     @Published private(set) var closed: Set<Int> = []
     /// The icon being dragged along the strip, and the icon the pretend pointer rests on.
     @Published private(set) var lifted: Int?
@@ -193,7 +202,7 @@ final class TourSim: ObservableObject {
             monitorFrame = nil
             recording = nil
             stripHidden = false
-            decluttered = false
+            arrangements = []
             closed = []
             lifted = nil
             pointer = nil
@@ -318,23 +327,12 @@ final class TourSim: ObservableObject {
             let home = CGRect(x: area.minX + window.home.minX * area.width,
                               y: area.minY + window.home.minY * area.height,
                               width: window.home.width * area.width, height: window.home.height * area.height)
-            let size = preferredSize(of: id, in: area)?.applied(to: home.size, within: area.size) ?? home.size
+            let size = preferred[id].map { scaled($0, to: area) }?.applied(to: home.size, within: area.size) ?? home.size
             out[id] = fit(window, in: Declutter.fit(CGRect(origin: home.origin, size: size), into: area))
         }
-        if decluttered, here.count >= 2 {
-            // Every window in view at once, none on top of another.
-            let options = TileLayout.options(for: here.count)
-            if let layout = options.first(where: { $0.kind == "Grid" }) ?? options.first(where: { $0.kind == "Columns" }) {
-                let limits = here.map { id in window(id)?.aspect.map { SizeLimits(aspect: $0) } ?? .none }
-                let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 6,
-                                               preferred: here.map { preferredSize(of: $0, in: area) })
-                // Unlike tiling, decluttering leaves a window the size it prefers.
-                for (id, frame) in zip(here, frames) {
-                    let size = preferredSize(of: id, in: area)?.box(in: frame.size) ?? frame.size
-                    out[id] = fit(window(id), in: CGRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
-                                                         width: size.width, height: size.height))
-                }
-            }
+        for arrangement in arrangements where !arrangement.ids.isDisjoint(with: here) {
+            let placed = frames(of: arrangement, in: area)
+            for id in here where arrangement.ids.contains(id) { out[id] = placed[id] ?? out[id] }
         }
         let order = here.filter(tiled.contains)
         if order.count >= 2 {
@@ -344,7 +342,7 @@ final class TourSim: ObservableObject {
             if let layout {
                 let limits = order.map { id in window(id)?.aspect.map { SizeLimits(aspect: $0) } ?? .none }
                 let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 3,
-                                               preferred: order.map { preferredSize(of: $0, in: area) })
+                                               preferred: order.map { preferred[$0].map { scaled($0, to: area) } })
                 for (id, frame) in zip(order, frames) { out[id] = frame }
             }
         }
@@ -354,8 +352,34 @@ final class TourSim: ObservableObject {
         return out
     }
 
-    private func preferredSize(of id: Int, in area: CGRect) -> PreferredSize? {
-        guard var size = preferred[id] else { return nil }
+    /// Every window in view at once, none on top of another.
+    private func frames(of arrangement: Arrangement, in area: CGRect) -> [Int: CGRect] {
+        let order = arrangement.order
+        let options = TileLayout.options(for: order.count)
+        guard let layout = options.first(where: { $0.kind == "Grid" }) ?? options.first(where: { $0.kind == "Columns" })
+        else { return [:] }
+        let limits = order.map { id in window(id)?.aspect.map { SizeLimits(aspect: $0) } ?? .none }
+        let preferred = order.map { arrangement.preferred[$0].map { scaled($0, to: area) } }
+        let frames = TileSolver.frames(units: layout.frames, limits: limits, in: area, inset: 6, preferred: preferred)
+        var out: [Int: CGRect] = [:]
+        // Unlike tiling, decluttering leaves a window the size it prefers.
+        for (index, frame) in frames.enumerated() {
+            let size = preferred[index]?.box(in: frame.size) ?? frame.size
+            out[order[index]] = fit(window(order[index]), in: CGRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
+                                                                     width: size.width, height: size.height))
+        }
+        return out
+    }
+
+    /// These windows are placed some other way now; the rest of their arrangement stays put.
+    private func leaveArrangement(_ ids: [Int]) {
+        for index in arrangements.indices { arrangements[index].ids.subtract(ids) }
+        arrangements.removeAll { $0.ids.isEmpty }
+    }
+
+    /// A preferred size, kept as on `sizingDesk`, for a desktop with this free area.
+    private func scaled(_ size: PreferredSize, to area: CGRect) -> PreferredSize {
+        var size = size
         size.width = size.width.map { ($0 * area.width / Self.sizingDesk.width).rounded() }
         size.height = size.height.map { ($0 * area.height / Self.sizingDesk.height).rounded() }
         return size
@@ -629,7 +653,7 @@ final class TourSim: ObservableObject {
                 } else if let index = action.moveMonitorIndex {
                     moveTarget(toMonitor: index - 1)
                 } else {
-                    flash(.note, "\(action.title) — try it on your real windows after the tour")
+                    flash(.note, "\(action.title), try it on your real windows after the tour")
                 }
             }
         }
@@ -786,7 +810,7 @@ final class TourSim: ObservableObject {
         endAiming()
         tiled = ids
         tiledLayout = layout.name
-        decluttered = false
+        leaveArrangement(ids)
         maximized.subtract(ids)
         fullscreen = nil
         raiseTiled()
@@ -813,8 +837,7 @@ final class TourSim: ObservableObject {
                 return
             }
             endAiming()
-            for index in groups.indices { groups[index].ids.removeAll(where: ids.contains) }
-            groups.removeAll { $0.ids.count < 2 }
+            removeFromGroups(ids)
             groups.append(Group(id: nextGroupID, ids: ids))
             nextGroupID += 1
             dropStaleLock()
@@ -824,7 +847,7 @@ final class TourSim: ObservableObject {
             return
         }
         guard let selected, let group = group(of: selected) else {
-            flash(.note, "Nothing to ungroup — aim at several windows to make a group")
+            flash(.note, "Nothing to ungroup, aim at several windows to make a group")
             return
         }
         groups.removeAll { $0.id == group.id }
@@ -852,6 +875,12 @@ final class TourSim: ObservableObject {
         flash(.note, "Cycling locked to this group")
     }
 
+    /// A group left with fewer than two windows is no group any more.
+    private func removeFromGroups(_ ids: [Int]) {
+        for index in groups.indices { groups[index].ids.removeAll(where: ids.contains) }
+        groups.removeAll { $0.ids.count < 2 }
+    }
+
     private func dropStaleLock() {
         if let lockedGroup, !groups.contains(where: { $0.id == lockedGroup }) { self.lockedGroup = nil }
     }
@@ -870,7 +899,6 @@ final class TourSim: ObservableObject {
         if tiled.contains(target) { tiled = [] }
         select(target)
         maximized.insert(target)
-        decluttered = false
         done.insert(.maximized)
     }
 
@@ -891,7 +919,7 @@ final class TourSim: ObservableObject {
     private func goToSpace(_ index: Int) {
         if aiming { endAiming() }
         guard index <= spaceCount else {
-            flash(.note, spaceCount == 1 ? "No workspace \(index) — there is only one" : "No workspace \(index) — there are \(spaceCount)")
+            flash(.note, spaceCount == 1 ? "No workspace \(index), there is only one" : "No workspace \(index), there are \(spaceCount)")
             return
         }
         let monitor = focusedMonitor
@@ -947,7 +975,7 @@ final class TourSim: ObservableObject {
     private func focusMonitor(_ index: Int) -> Bool {
         if aiming { endAiming() }
         guard monitorCount > 1 else {
-            flash(.note, "Only one monitor — there is no other to go to")
+            flash(.note, "Only one monitor, there is no other to go to")
             return false
         }
         guard index < monitorCount else {
@@ -968,12 +996,13 @@ final class TourSim: ObservableObject {
     @discardableResult
     private func moveTarget(toMonitor index: Int) -> Bool {
         guard monitorCount > 1 else {
-            flash(.note, "Only one monitor — there is nowhere else to move the window")
+            flash(.note, "Only one monitor, there is nowhere else to move the window")
             return false
         }
         guard let target = takeTarget(), index < monitorCount, monitor(of: target) != index else { return false }
         monitorOf[target] = index
         spaceOf[target] = shownSpace[index]
+        leaveArrangement([target])
         tiled.removeAll { $0 == target }
         select(target)
         flashMonitor(index)
@@ -1003,7 +1032,12 @@ final class TourSim: ObservableObject {
 
     private func declutter() {
         if aiming { endAiming() }
-        decluttered = true
+        for monitor in 0..<monitorCount {
+            let here = queue(onMonitor: monitor).filter(isOnShow)
+            guard here.count >= 2 else { continue }
+            leaveArrangement(here)
+            arrangements.append(Arrangement(order: here, preferred: preferred, ids: Set(here)))
+        }
         tiled = []
         maximized = []
         fullscreen = nil
@@ -1041,7 +1075,7 @@ final class TourSim: ObservableObject {
     private func toggleStrip() {
         stripHidden.toggle()
         done.insert(stripHidden ? .hidStrip : .stripBack)
-        flash(.note, stripHidden ? "Strip hidden — it comes back while aiming" : "Strip shown")
+        flash(.note, stripHidden ? "Strip hidden, it comes back while aiming" : "Strip shown")
     }
 
     private func closeTarget() {
@@ -1053,6 +1087,9 @@ final class TourSim: ObservableObject {
         done.insert(wasAiming ? .closedWhileAiming : .closed)
         closed.formUnion(targets)
         tiled.removeAll(where: targets.contains)
+        leaveArrangement(targets)
+        removeFromGroups(targets)
+        dropStaleLock()
         if let selected, targets.contains(selected) {
             self.selected = zOrder.last { !targets.contains($0) && monitor(of: $0) == monitor(of: first) && isOnShow($0) }
         }
@@ -1061,8 +1098,6 @@ final class TourSim: ObservableObject {
     }
 
     // MARK: - Quick marks
-
-    static let markTimeout: TimeInterval = 5
 
     private func beginBind() {
         guard let target = takeTarget() else { return }
@@ -1096,6 +1131,10 @@ final class TourSim: ObservableObject {
         case kVK_ANSI_R: kind = .ratio
         case kVK_ANSI_0:
             preferred[target] = nil
+            // Back to an even share at once, where declutter placed it.
+            for index in arrangements.indices where arrangements[index].ids.contains(target) {
+                arrangements[index].preferred[target] = nil
+            }
             flash(.note, "\(name): no preferred size")
             return
         default: return
@@ -1105,23 +1144,18 @@ final class TourSim: ObservableObject {
         flash(.note, "\(name) keeps this \(kind.title.lowercased())")
     }
 
-    /// Holds the prompt up until the mark's key comes, or for as long as the real one waits.
+    /// Holds the prompt up until a key comes that means something to it, as the real ones do.
     private func awaitMarkKey(_ capture: MarkCapture, prompt: String) {
         flashCount += 1
         let id = flashCount
         markCapture = capture
         markPrompt = Flash(id: id, text: prompt)
         note = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.markTimeout) { [weak self] in
-            guard let self, self.markPrompt?.id == id else { return }
-            self.change {
-                self.markPrompt = nil
-                self.markCapture = nil
-            }
-        }
     }
 
     private func markKey(_ keyCode: Int, for capture: MarkCapture) {
+        if case .size = capture, keyCode != kVK_Escape,
+           ![kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_R, kVK_ANSI_0].contains(keyCode) { return }
         markPrompt = nil
         markCapture = nil
         guard keyCode != kVK_Escape else { return }

@@ -213,4 +213,22 @@ final class MonitorPlannerTests: XCTestCase {
         prefs.stripDisplay = .hidden
         XCTAssertEqual(MonitorPlanner.stripReduced(area, prefs: prefs), area)
     }
+
+    // MARK: - The pointer after a move to a workspace
+
+    func testThePointerStaysWhenTheWorkspaceIsOnItsMonitor() {
+        let screen = NSRect(x: 0, y: 0, width: 1710, height: 1107)
+        XCTAssertFalse(MonitorPlanner.pointerGoesAlong(from: NSPoint(x: 20, y: 30), toScreen: screen))
+        XCTAssertFalse(MonitorPlanner.pointerGoesAlong(from: NSPoint(x: 900, y: 1107), toScreen: screen),
+                       "at the very top edge the pointer reads one past the last row")
+    }
+
+    func testThePointerGoesAlongToAWorkspaceOnAnotherMonitor() {
+        let other = NSRect(x: 1710, y: 0, width: 2560, height: 1440)
+        XCTAssertTrue(MonitorPlanner.pointerGoesAlong(from: NSPoint(x: 20, y: 30), toScreen: other))
+    }
+
+    func testThePointerStaysWhenTheMonitorIsNotKnown() {
+        XCTAssertFalse(MonitorPlanner.pointerGoesAlong(from: .zero, toScreen: nil))
+    }
 }

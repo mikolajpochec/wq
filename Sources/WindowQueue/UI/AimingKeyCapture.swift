@@ -29,7 +29,8 @@ final class AimingKeyCapture {
     var onKey: ((Press) -> Void)?
     /// A key press that is not one of the aiming keys, so it can be matched against WindowQueue's
     /// own shortcuts: the tap swallows everything, and they would otherwise never fire.
-    var onShortcut: ((Int, CGEventFlags) -> Void)?
+    /// `repeated` is true for the presses a key held down goes on sending.
+    var onShortcut: ((_ keyCode: Int, _ flags: CGEventFlags, _ repeated: Bool) -> Void)?
     /// Fires when the mode should end without the user having confirmed anything.
     var onDismiss: (() -> Void)? {
         didSet { grabber.onDismiss = onDismiss }
@@ -52,6 +53,33 @@ final class AimingKeyCapture {
         return HotkeyAction.allCases.first {
             !alongQueue.contains($0) && prefs.combo(for: $0).matches(keyCode: keyCode, flags: flags)
         }
+    }
+
+    /// What a press of an aiming key stands for instead of its aiming meaning, custom commands
+    /// included: super-Return opens the terminal it is set to open.
+    static func claimed(keyCode: Int, flags: CGEventFlags, prefs: Preferences,
+                        commands: [CustomCommand]) -> HotkeyManager.Target? {
+        if let action = shortcut(keyCode: keyCode, flags: flags, prefs: prefs) { return .action(action) }
+        let held = flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+        guard !held.isEmpty, held != .maskShift else { return nil }
+        return CustomCommand.live(commands, prefs: prefs)
+            .first { $0.combo.matches(keyCode: keyCode, flags: flags) }.map { .command($0.command) }
+    }
+
+    /// Whether a key held down keeps acting. Walking the queue does; anything else would be done
+    /// over and over, or undone by its own second press.
+    static func actsOnRepeat(_ key: Key) -> Bool {
+        switch key {
+        case .up, .down, .left, .right, .back, .forward: return true
+        case .enter, .space, .all, .cancel: return false
+        }
+    }
+
+    /// Whether a shortcut held down in the mode keeps acting: the ones that walk the queue, whatever
+    /// key they are on.
+    static func actsOnRepeat(_ target: HotkeyManager.Target?) -> Bool {
+        guard case .action(let action) = target else { return false }
+        return [.cyclePrevious, .cycleNext, .moveLeft, .moveRight].contains(action)
     }
 
     init() {
@@ -87,6 +115,10 @@ final class AimingKeyCapture {
         default: key = nil
         }
 
+        // Swallowed all the same: the key belongs to the mode while it is held.
+        let repeated = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if repeated, let key, !Self.actsOnRepeat(key) { return true }
+
         if Diagnostics.isEnabled {
             Diagnostics.note("aiming key code=\(event.keyCode) mapped=\(key.map(String.init(describing:)) ?? "none")")
         }
@@ -95,7 +127,7 @@ final class AimingKeyCapture {
         if key == nil {
             let code = event.keyCode
             let flags = event.flags
-            DispatchQueue.main.async { [weak self] in self?.onShortcut?(code, flags) }
+            DispatchQueue.main.async { [weak self] in self?.onShortcut?(code, flags, repeated) }
         }
         if let key {
             let code = event.keyCode
@@ -108,7 +140,7 @@ final class AimingKeyCapture {
                 // Held with a shortcut's modifiers, an aiming key is that shortcut: super-Control-
                 // Shift-Space sends the aimed windows to the next monitor rather than committing.
                 if press.moves, self.claimsKey?(code, flags) == true {
-                    self.onShortcut?(code, flags)
+                    self.onShortcut?(code, flags, repeated)
                 } else {
                     self.onKey?(press)
                 }

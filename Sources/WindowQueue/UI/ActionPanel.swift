@@ -77,8 +77,7 @@ struct ActionPanelView: View {
                 .fill(hovered ? Color.accentColor.opacity(0.3) : Color.primary.opacity(0.07))
         )
         .contentShape(Rectangle())
-        // The panel is never key, so a zero-distance drag is what registers a click in it.
-        .gesture(DragGesture(minimumDistance: 0).onEnded { _ in pick(action) })
+        .onPanelClick { pick(action) }
     }
 }
 
@@ -131,6 +130,8 @@ final class ActionPanelController {
     }
 
     var isVisible: Bool { panel?.isVisible == true }
+    /// Where the tiles are on screen, or nil while they are not.
+    var frame: NSRect? { isVisible ? panel?.frame : nil }
 
     func show(_ actions: [AimAction]) {
         guard !actions.isEmpty else {

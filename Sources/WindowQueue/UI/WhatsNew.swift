@@ -200,6 +200,8 @@ struct WhatsNewView: View {
                     }
                     .buttonStyle(.plain)
                     .help(features[index].title)
+                    .accessibilityLabel(features[index].title)
+                    .accessibilityAddTraits(index == model.tipIndex ? .isSelected : [])
                 }
             }
             Text("\(model.tipIndex + 1) of \(features.count)")
@@ -233,7 +235,7 @@ struct WhatsNewView: View {
                                 .font(.system(size: 15, weight: .bold))
                             Text("This desktop is pretend; your real windows stay put.")
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
-                            Text(.init("Try: **\(hint)**")).font(.system(size: 12)).padding(.top, 2)
+                            (Text("Try: ") + Text(verbatim: hint).bold()).font(.system(size: 12)).padding(.top, 2)
                         }
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 18)
@@ -306,7 +308,7 @@ final class WhatsNewWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func present() {
-        if window?.isVisible != true { model.show(.tips) }
+        if window?.isVisible != true { model.start(at: .tips) }
         showWindow(nil)
         if let window { OwnWindows.present(window) }
     }

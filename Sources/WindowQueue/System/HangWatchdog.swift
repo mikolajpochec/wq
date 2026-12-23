@@ -11,7 +11,7 @@ enum HangWatchdog {
     /// A beat this late is a stall worth a line in the log.
     static let reportAfter: TimeInterval = 0.5
     /// A stall this long, still going, is sampled (diagnostics only).
-    static let sampleAfter: TimeInterval = 1.2
+    static let sampleAfter: TimeInterval = 0.6
     /// At most one sample this often, so a run of freezes does not fill the disk.
     static let sampleInterval: TimeInterval = 300
     /// Hang samples kept; older ones are deleted.
@@ -19,24 +19,27 @@ enum HangWatchdog {
 
     private static let beatInterval: TimeInterval = 0.25
     private static let lock = NSLock()
-    private static var lastBeat = Date()
+    private static var lastBeat = now()
     private static var started = false
+
+    /// Seconds the Mac has been awake. A wall clock runs on while it sleeps, and waking up would
+    /// read as a freeze as long as the nap.
+    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     static func start() {
         guard !started else { return }
         started = true
-        lastBeat = Date()
+        lastBeat = now()
 
-        var previous = Date()
+        var previous = now()
         let timer = Timer(timeInterval: beatInterval, repeats: true) { _ in
-            let now = Date()
-            let gap = now.timeIntervalSince(previous) - beatInterval
+            let now = now()
+            let gap = now - previous - beatInterval
             previous = now
             lock.lock()
             lastBeat = now
             lock.unlock()
-            // Far longer than any freeze: the Mac was asleep, not the app.
-            if gap >= reportAfter, gap < 60 {
+            if gap >= reportAfter {
                 Diagnostics.note(String(format: "hang: main thread stalled for %.2f s", gap))
             }
         }
@@ -50,18 +53,13 @@ enum HangWatchdog {
     }
 
     private static func watch() {
-        var lastSample = Date.distantPast
+        var lastSample = -sampleInterval
         var sampledThisStall = false
-        var lastWake = Date()
         while true {
             Thread.sleep(forTimeInterval: beatInterval)
-            let now = Date()
-            // This thread was not running either (the Mac slept): what looks like a stall is not one.
-            let asleep = now.timeIntervalSince(lastWake) > 2
-            lastWake = now
+            let now = now()
             lock.lock()
-            if asleep { lastBeat = now }
-            let stalled = now.timeIntervalSince(lastBeat)
+            let stalled = now - lastBeat
             lock.unlock()
 
             if stalled < reportAfter {
@@ -69,7 +67,7 @@ enum HangWatchdog {
                 continue
             }
             guard stalled >= sampleAfter, !sampledThisStall,
-                  now.timeIntervalSince(lastSample) >= sampleInterval,
+                  now - lastSample >= sampleInterval,
                   Diagnostics.isEnabled
             else { continue }
             sampledThisStall = true

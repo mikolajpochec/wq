@@ -24,6 +24,13 @@ struct KeyCombo: Codable, Equatable, Hashable {
         self.init(keyCode: UInt32(event.keyCode), modifiers: mods)
     }
 
+    /// Shift with a letter, digit or sign: how a capital is typed, which as a system-wide shortcut would
+    /// be taken away from every app.
+    var isTyping: Bool {
+        modifiers == UInt32(shiftKey)
+            && (KeyCombo.specialNames[Int(keyCode)] == nil || [kVK_Space, kVK_Return, kVK_Tab, kVK_Delete].contains(Int(keyCode)))
+    }
+
     static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
         var mods: UInt32 = 0
         if flags.contains(.command) { mods |= UInt32(cmdKey) }
@@ -65,6 +72,8 @@ struct KeyCombo: Codable, Equatable, Hashable {
         kVK_UpArrow: "↑", kVK_DownArrow: "↓", kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3",
         kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6", kVK_F7: "F7", kVK_F8: "F8",
         kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+        kVK_F13: "F13", kVK_F14: "F14", kVK_F15: "F15", kVK_F16: "F16", kVK_F17: "F17", kVK_F18: "F18",
+        kVK_F19: "F19", kVK_F20: "F20",
     ]
 
     /// Layout-aware label for a virtual key code, e.g. `30` -> `]` on a US layout.

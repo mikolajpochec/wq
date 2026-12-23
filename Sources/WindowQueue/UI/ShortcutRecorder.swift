@@ -4,6 +4,8 @@ import SwiftUI
 /// Click-to-record view for a single shortcut. Captures the next key press with modifiers.
 struct ShortcutRecorder: NSViewRepresentable {
     let combo: KeyCombo?
+    /// What the shortcut is for, as VoiceOver says it.
+    var title = ""
     /// Aiming mode has the keyboard to itself, so its own keys are bare ones; a global shortcut
     /// cannot be, and there a bare key is refused.
     var allowsBareKey = false
@@ -11,6 +13,7 @@ struct ShortcutRecorder: NSViewRepresentable {
 
     func makeNSView(context: Context) -> RecorderView {
         let view = RecorderView()
+        view.title = title
         view.onChange = onChange
         view.combo = combo
         view.allowsBareKey = allowsBareKey
@@ -18,6 +21,7 @@ struct ShortcutRecorder: NSViewRepresentable {
     }
 
     func updateNSView(_ view: RecorderView, context: Context) {
+        view.title = title
         view.onChange = onChange
         view.combo = combo
         view.allowsBareKey = allowsBareKey
@@ -26,15 +30,76 @@ struct ShortcutRecorder: NSViewRepresentable {
     final class RecorderView: NSView {
         var onChange: ((KeyCombo) -> Void)?
         var combo: KeyCombo? { didSet { needsDisplay = true } }
+        var title = ""
         var allowsBareKey = false
-        private var isRecording = false { didSet { needsDisplay = true } }
+        private var isRecording = false {
+            didSet {
+                guard isRecording != oldValue else { return }
+                ShortcutRecording.shared.isActive = isRecording
+                needsDisplay = true
+            }
+        }
+        private var resignKeyObserver: NSObjectProtocol?
+
+        deinit {
+            stopWatchingWindow()
+            if isRecording { ShortcutRecording.shared.isActive = false }
+        }
+
+        private func stopWatchingWindow() {
+            resignKeyObserver.map(NotificationCenter.default.removeObserver)
+            resignKeyObserver = nil
+        }
+
+        /// Recording holds back every WindowQueue shortcut, so it must not outlast the user's
+        /// attention: it ends when they turn to another window, or the row goes away.
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            isRecording = false
+            stopWatchingWindow()
+            guard let newWindow else { return }
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: newWindow, queue: nil
+            ) { [weak self] _ in self?.isRecording = false }
+        }
+
+        /// ⌘ shortcuts are offered to the menus before `keyDown`, where ⌘W would close Settings.
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard isRecording else { return super.performKeyEquivalent(with: event) }
+            keyDown(with: event)
+            return true
+        }
 
         override var acceptsFirstResponder: Bool { true }
         override var intrinsicContentSize: NSSize { NSSize(width: 130, height: 24) }
 
         override func mouseDown(with event: NSEvent) {
+            startRecording()
+        }
+
+        private func startRecording() {
             window?.makeFirstResponder(self)
             isRecording = true
+        }
+
+        // Drawn by hand, the box says nothing of itself.
+        override func isAccessibilityElement() -> Bool { true }
+        override func accessibilityRole() -> NSAccessibility.Role? { .button }
+        override func accessibilityLabel() -> String? { title.isEmpty ? "Shortcut" : "\(title), shortcut" }
+        override func accessibilityValue() -> Any? { text }
+        override func accessibilityHelp() -> String? { "Press, then type the new keys. Escape cancels." }
+        override func accessibilityPerformPress() -> Bool {
+            startRecording()
+            return true
+        }
+
+        override var focusRingMaskBounds: NSRect { bounds }
+        override func drawFocusRingMask() {
+            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+        }
+
+        private var text: String {
+            isRecording ? "Press keys…" : (combo?.displayString ?? "Unset")
         }
 
         override func resignFirstResponder() -> Bool {
@@ -43,16 +108,21 @@ struct ShortcutRecorder: NSViewRepresentable {
         }
 
         override func keyDown(with event: NSEvent) {
-            guard isRecording else { super.keyDown(with: event); return }
-            if event.keyCode == 53 { // Escape cancels
+            guard isRecording else {
+                // Reached with Tab, it starts as any button does.
+                guard event.keyCode == 49 else { return super.keyDown(with: event) }
+                return startRecording()
+            }
+            if event.keyCode == 53, KeyCombo.carbonModifiers(from: event.modifierFlags) == 0 { // Escape cancels
                 isRecording = false
                 window?.makeFirstResponder(nil)
                 return
             }
             guard let recorded = KeyCombo(event: event)
-                ?? (allowsBareKey ? KeyCombo(keyCode: UInt32(event.keyCode), modifiers: 0) : nil)
+                ?? (allowsBareKey ? KeyCombo(keyCode: UInt32(event.keyCode), modifiers: 0) : nil),
+                allowsBareKey || !recorded.isTyping
             else {
-                NSSound.beep() // bare keys cannot be global shortcuts
+                NSSound.beep() // keys that type cannot be global shortcuts
                 return
             }
             combo = recorded
@@ -69,7 +139,6 @@ struct ShortcutRecorder: NSViewRepresentable {
             (isRecording ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
             path.stroke()
 
-            let text = isRecording ? "Press keys…" : (combo?.displayString ?? "Unset")
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 12),
                 .foregroundColor: isRecording ? NSColor.controlAccentColor : NSColor.labelColor,

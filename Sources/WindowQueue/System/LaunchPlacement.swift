@@ -8,6 +8,44 @@ enum LaunchPlacement {
         var space: UInt64
     }
 
+    /// Whether a new window is the one the launch was for, rather than one the user has since opened
+    /// themselves in an app they went to.
+    /// - Parameters:
+    ///   - isNewProcess: its app started after the launch was asked for.
+    ///   - sinceSelection: how long the user has been in the window selected now, if that changed
+    ///     since the launch. An app coming forward to open a window focuses one it had first, but
+    ///     only for a moment.
+    ///   - wentElsewhere: the user has picked another window or workspace since, with nothing left to
+    ///     pick for the launch itself.
+    static func isMeant(isNewProcess: Bool, sinceSelection: TimeInterval?, sinceLaunch: TimeInterval = 0,
+                        wentElsewhere: Bool = false) -> Bool {
+        // Right after the launch a change can be its own doing.
+        if !isNewProcess, wentElsewhere, sinceLaunch > 3 { return false }
+        return isNewProcess || (sinceSelection ?? 0) < 3
+    }
+
+    /// How long after a launch a window can still be the one it was for.
+    static let patience: TimeInterval = 20
+
+    /// The desktop the user is on the way to, for a launch asked for meanwhile. A slide can also be
+    /// WindowQueue putting another monitor's desktop back, and then the user is not going anywhere.
+    /// - Parameters:
+    ///   - focusing: the desktop of the window about to be focused.
+    ///   - isPointed: another monitor, with no window on it, has been gone to since.
+    static func heading(_ destination: UInt64?, requested: UInt64?, sinceRequest: TimeInterval, focusing: UInt64?,
+                        selected: UInt64?, isPointed: Bool) -> UInt64? {
+        guard let destination, !isPointed else { return nil }
+        let isAskedFor = requested == destination && sinceRequest < 3
+        return isAskedFor || focusing == destination || selected == destination ? destination : nil
+    }
+
+    /// The desktops on show as they will be once a slide under way is over.
+    /// - Parameter display: the display (by UUID) the slide is on.
+    static func shown(_ shown: [String: UInt64], headingTo space: UInt64?, on display: String?) -> [String: UInt64] {
+        guard let space, let display else { return shown }
+        return shown.merging([display: space]) { $1 }
+    }
+
     /// The desktops to put back on show once a launched window has been taken to the target display.
     ///
     /// Activating an app whose windows all sit on hidden desktops makes macOS slide a display over

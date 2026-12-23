@@ -62,8 +62,6 @@ final class OverlaySpace {
     /// High enough to stay above desktops and fullscreen spaces.
     private static let level: Int32 = 100
 
-    var isAvailable: Bool { spaceID != nil }
-
     /// Experimental, off by default: `defaults write com.mpochec.windowqueue overlayOnlyPanels -bool true`.
     ///
     /// Adding a "join all Spaces" window to the overlay space does not take it off the desktops: it

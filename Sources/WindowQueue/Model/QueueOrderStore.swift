@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -9,7 +10,7 @@ import Foundation
 /// simply left in discovery order.
 final class QueueOrderStore {
     private static let defaultsKey = "queueOrder.v1"
-    private static let saveDelay: TimeInterval = 2
+    private static let saveDelay: TimeInterval = 10
 
     private var cancellable: AnyCancellable?
     private var hasRestored = false
@@ -25,15 +26,34 @@ final class QueueOrderStore {
         model.applyOrder(keys: saved)
     }
 
-    /// Starts recording the order, well after the churn of a window being opened or closed.
+    /// Starts recording the order, a while after each change and before the Mac shuts down.
     func startSaving(_ model: WindowQueueModel) {
+        let save = DelayedSave(after: Self.saveDelay) { [weak self, weak model] in
+            // An empty queue is a transient state, during launch or while the last window closes,
+            // and saving it would throw away a perfectly good arrangement.
+            guard let self, let model, !model.windows.isEmpty else { return }
+            // The logout may have been called off since; the change still counts then.
+            guard Date() > self.pausedUntil else { self.save?.request(); return }
+            UserDefaults.standard.set(model.windows.map(\.orderKey), forKey: Self.defaultsKey)
+        }
+        self.save = save
         cancellable = model.$windows
-            // An empty queue is a transient state — during launch, or while the last window closes
-            // — and saving it would throw away a perfectly good arrangement.
-            .filter { !$0.isEmpty }
-            .debounce(for: .seconds(Self.saveDelay), scheduler: RunLoop.main)
-            .sink { windows in
-                UserDefaults.standard.set(windows.map(\.orderKey), forKey: Self.defaultsKey)
+            .map { $0.map(\.orderKey) }
+            .removeDuplicates()
+            .sink { _ in save.request() }
+        // Logging out, the other apps go one after another; what is left of the queue by the end is
+        // not the order to come back to.
+        powerOff = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willPowerOffNotification)
+            .sink { [weak self] _ in
+                save.flush()
+                self?.pausedUntil = Date().addingTimeInterval(60)
             }
     }
+
+    /// Saves a change still waiting to be: the app is quitting.
+    func flush() { save?.flush() }
+
+    private var save: DelayedSave?
+    private var powerOff: AnyCancellable?
+    private var pausedUntil = Date.distantPast
 }

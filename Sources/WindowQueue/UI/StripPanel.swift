@@ -137,8 +137,8 @@ final class StripController {
     private let onSelect: (ManagedWindow) -> Void
     private let onHold: (ManagedWindow?) -> Void
     private let onClose: (ManagedWindow) -> Void
-    /// Steps the selection by whole rows as the wheel turns.
-    private let onScroll: (Int) -> Void
+    /// Steps the selection by whole rows as the wheel turns over the strip on a display.
+    private let onScroll: (Int, CGDirectDisplayID?) -> Void
     /// The pointer is over the tile the covered windows are collapsed into, with how many there are,
     /// or over it no longer.
     var onHiddenStackHold: (([ManagedWindow]) -> Void)?
@@ -149,8 +149,8 @@ final class StripController {
     var onContextMenu: ((ManagedWindow, NSView, NSPoint) -> Void)?
     /// The window being dragged along the strip and where it would land, or nil once dropped.
     var onDragTarget: ((ManagedWindow?, Int) -> Void)?
-    /// The current-workspace badge was clicked.
-    var onBadgeTap: (() -> Void)?
+    /// The current-workspace badge was clicked, on the strip on that display.
+    var onBadgeTap: ((CGDirectDisplayID?) -> Void)?
 
     /// Keyed by display id. Panels are kept while hidden so coming back is instant and nothing is
     /// rebuilt when a screen switches to a fullscreen space and back.
@@ -165,6 +165,14 @@ final class StripController {
     /// Live position of an icon being dragged, which the queue order does not yet reflect.
     private var dragOffset: (id: CGWindowID, y: CGFloat)?
     private var hoveredID: CGWindowID?
+    private lazy var syncSoon = Coalesced { [weak self] in
+        self?.sync()
+        self?.onSynced?()
+    }
+    /// The strips are up to date with the queue and the settings, for what goes by where they are.
+    var onSynced: (() -> Void)?
+    /// Whether the popup up for `hoveredID` names a group rather than a window.
+    private var hoversGroup = false
     /// Wheel travel not yet worth a whole step.
     private var scrollTravel: CGFloat = 0
     /// Display the strip is peeking out on in invisible mode, while the pointer rests at it.
@@ -198,8 +206,16 @@ final class StripController {
     var isReplacedByGroup = false {
         didSet {
             guard isReplacedByGroup != oldValue else { return }
-            for strip in strips.values { strip.state.isReplacedByGroup = isReplacedByGroup }
-            if isReplacedByGroup { pointerStrip.map { pointerMoved(to: nil, in: $0) } }
+            syncReplaced()
+            if let pointerStrip, pointerStrip.state.isReplacedByGroup { pointerMoved(to: nil, in: pointerStrip) }
+        }
+    }
+
+    /// The group's strip is on one display, and the strips on the others stay.
+    private func syncReplaced() {
+        let replaced = isReplacedByGroup ? groupStrip : nil
+        for strip in strips.values where strip.state.isReplacedByGroup != (strip === replaced) {
+            strip.state.isReplacedByGroup = strip === replaced
         }
     }
 
@@ -208,7 +224,7 @@ final class StripController {
          onSelect: @escaping (ManagedWindow) -> Void,
          onHold: @escaping (ManagedWindow?) -> Void,
          onClose: @escaping (ManagedWindow) -> Void,
-         onScroll: @escaping (Int) -> Void) {
+         onScroll: @escaping (Int, CGDirectDisplayID?) -> Void) {
         self.model = model
         self.store = store
         self.onSelect = onSelect
@@ -219,15 +235,14 @@ final class StripController {
 
     func start() {
         model.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.sync() }
+            .sink { [weak self] _ in self?.syncSoon.request() }
             .store(in: &cancellables)
         store.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.sync() }
+            .sink { [weak self] _ in self?.syncSoon.request() }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-            .sink { [weak self] _ in self?.sync() }
+            // With the group's strip, which goes beside this one.
+            .sink { [weak self] _ in self?.syncSoon.request() }
             .store(in: &cancellables)
         // The selected screen follows focus, which can move without the queue changing.
         let workspace = NSWorkspace.shared.notificationCenter
@@ -317,7 +332,7 @@ final class StripController {
         let screens = NSScreen.screens
         guard let screen = screens.first(where: { NSMouseInRect(point, $0.frame, false) }),
               let id = Self.displayID(of: screen) else { return nil }
-        let active = NSScreen.main ?? screens.first
+        let active = activeScreen ?? screens.first
         guard screen == active || store.prefs.stripDisplay == .highlightActiveScreen,
               peekZone(on: screen, strip: strips[id], keeping: false).contains(point) else { return nil }
         return (id, screen)
@@ -366,7 +381,8 @@ final class StripController {
     /// Reads how light the screen is behind each strip's workspace number, so the number can
     /// switch between dark and light to stay readable.
     private func sampleBackdrops() {
-        guard store.prefs.showSpaceBadge, Date() >= backdropQuietUntil else { return }
+        // Taking a picture of a display that is off would only cost power.
+        guard store.prefs.showSpaceBadge, Date() >= backdropQuietUntil, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
         for strip in strips.values where strip.panel.isVisible {
             guard let rect = badgeFrame(of: strip) else { continue }
             backdrop.luminance(behind: rect, on: strip.screen) { [weak self, weak strip] luminance in
@@ -425,16 +441,41 @@ final class StripController {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
     }
 
+    /// What goes away under a pointer at rest takes its popup along: a window that closes, a group
+    /// broken up, the tile of covered windows once they are back, the strip itself.
+    private func endHoverOfGoneWindow() {
+        guard let id = hoveredID else { return }
+        let isThere: Bool
+        if let strip = pointerStrip, strip.panel.isVisible {
+            isThere = if id == Self.stackHoverID {
+                !contentLayout(of: strip).hiddenWindows.isEmpty
+            } else if hoversGroup {
+                model.group(of: id) != nil
+            } else {
+                model.windows.contains { $0.id == id }
+            }
+        } else {
+            isThere = false
+        }
+        guard !isThere else { return }
+        hoveredID = nil
+        hoversGroup = false
+        // While aiming the popup is the aim's.
+        if model.aimingID == nil { onHold(nil) }
+    }
+
     private func sync() {
+        defer { endHoverOfGoneWindow() }
         let prefs = store.prefs
         guard prefs.stripDisplay != .hidden else {
             strips.values.forEach { $0.panel.orderOut(nil) }
             strips = [:]
+            dropDrag()
             return
         }
 
         let screens = NSScreen.screens
-        let active = NSScreen.main ?? screens.first
+        let active = activeScreen ?? screens.first
         let spaces = SpacesBridge.shared.screenSpaces()
         var present = Set<CGDirectDisplayID>()
 
@@ -489,7 +530,16 @@ final class StripController {
         for (id, strip) in strips where !present.contains(id) {
             strip.panel.orderOut(nil)
             strips[id] = nil
+            if strip === pointerStrip { dropDrag() }
         }
+        syncReplaced()
+    }
+
+    /// The strip an icon was being dragged on is gone, and with it the end of the drag.
+    private func dropDrag() {
+        guard dragOffset != nil else { return }
+        dragOffset = nil
+        onDragTarget?(nil, 0)
     }
 
     private func build(on screen: NSScreen) -> ScreenStrip {
@@ -497,7 +547,6 @@ final class StripController {
                                                      width: StripMetrics.thickness(prefs: store.prefs),
                                                      height: 100))
         let state = StripScreenState()
-        state.isReplacedByGroup = isReplacedByGroup
         var view = StripView(model: model, store: store, screen: state, onSelect: onSelect) { [weak self, weak panel] window, offset in
             guard let self else { return }
             if window != nil { self.pointerStrip = self.strips.values.first { $0.panel === panel } }
@@ -508,7 +557,17 @@ final class StripController {
             self.onHold(abs(offset) >= 4 ? nil : window)
         }
         view.onDragTarget = { [weak self] window, target in self?.onDragTarget?(window, target) }
-        view.onBadgeTap = { [weak self] in self?.onBadgeTap?() }
+        view.onBlockDrag = { [weak self, weak panel] window, offset in
+            guard let self else { return }
+            self.pointerStrip = self.strips.values.first { $0.panel === panel }
+            self.dragOffset = window.map { ($0.id, offset) }
+            // What the popup says of the tile, its place included, is no longer so.
+            guard self.hoveredID != nil else { return }
+            self.hoveredID = nil
+            self.hoversGroup = false
+            self.onHold(nil)
+        }
+        view.onBadgeTap = { [weak self, weak state] in self?.onBadgeTap?(state?.monitorID) }
         let hosting = HoverHostingView(rootView: view)
         hosting.autoresizingMask = [.width, .height]
         panel.acceptsMouseMovedEvents = true
@@ -519,7 +578,9 @@ final class StripController {
             guard let self, let strip else { return }
             self.pointerMoved(to: point, in: strip)
         }
-        hosting.onScroll = { [weak self] delta, precise in self?.scrolled(by: delta, precise: precise) }
+        hosting.onScroll = { [weak self, weak state] delta, precise in
+            self?.scrolled(by: delta, precise: precise, onMonitor: state?.monitorID)
+        }
         hosting.onMiddleClick = { [weak self, weak strip] point in
             guard let self, let strip, let window = self.window(at: point, in: strip) else { return }
             self.onClose(window)
@@ -582,7 +643,8 @@ final class StripController {
         let prefs = store.prefs
         guard prefs.focusMaximizedWindow, prefs.collapseCoveredWindows, let maximized = model.maximizedID
         else { return [] }
-        var ids = Set(model.stripWindows(onMonitor: monitor).filter { model.isCovered($0) }.map(\.id))
+        var ids = Set(model.stripWindows(onMonitor: monitor)
+            .filter { model.isCovered($0) && model.group(of: $0.id) == nil }.map(\.id))
         // The maximized window is drawn at the front of that tile, so it is part of it here too.
         guard !ids.isEmpty else { return [] }
         ids.insert(maximized)
@@ -592,8 +654,18 @@ final class StripController {
     /// The strip the popup points from: the one under the pointer, else the selected screen's.
     private var anchorStrip: ScreenStrip? {
         if let pointerStrip, pointerStrip.panel.isVisible { return pointerStrip }
+        return groupStrip
+    }
+
+    /// The screen worked on, which is the main one, or the one WindowQueue has gone to ahead of it.
+    private var activeScreen: NSScreen? {
+        model.heldMonitorID.flatMap { held in NSScreen.screens.first { Self.displayID(of: $0) == held } } ?? NSScreen.main
+    }
+
+    /// The strip a group's goes with: the selected screen's, wherever the pointer passes meanwhile.
+    private var groupStrip: ScreenStrip? {
         let visible = strips.values.filter { $0.panel.isVisible }
-        return visible.first { $0.state.isActive && $0.screen == NSScreen.main }
+        return visible.first { $0.state.isActive && $0.screen == activeScreen }
             ?? visible.first { $0.state.isActive }
             ?? visible.first
     }
@@ -605,11 +677,12 @@ final class StripController {
         // Flush with the end it is aligned to; the margin only keeps the other end off the edge.
         let leading = alignment == .start ? 0 : store.prefs.stripMargin
         let trailing = alignment == .end ? 0 : store.prefs.stripMargin
-        let free = max(0, length - leading - trailing - contentLayout(of: strip).totalHeight)
+        let start = StripLayout.start(inPanel: length, content: contentLayout(of: strip).totalHeight,
+                                      leading: leading, trailing: trailing, fraction: alignment.fraction)
         // The pair keeps the alignment as one: centred it shares the middle, at either end it grows
         // inwards, so this strip moves out of the way of the group's strip where that is needed.
         let shift = store.prefs.stripShift(forCompanion: companionLength)
-        return leading + free * alignment.fraction - shift
+        return start - shift
     }
 
     private func mainLength(of rect: NSRect) -> CGFloat {
@@ -626,7 +699,7 @@ final class StripController {
         // A drag already owns the popup, and aiming is keyboard-driven and drawn scaled, so the
         // unscaled hit-test would land on the wrong icon. A strip a group's has replaced is not
         // there to hover.
-        guard dragOffset == nil, model.aimingID == nil, point == nil || !isReplacedByGroup else { return }
+        guard dragOffset == nil, model.aimingID == nil, point == nil || !strip.state.isReplacedByGroup else { return }
 
         // The collapsed tile is not one window, so it gets its own popup rather than the name of
         // whichever window happens to be first inside it.
@@ -644,10 +717,14 @@ final class StripController {
         if let hovered, let group = model.group(of: hovered.id) {
             guard hoveredID != hovered.id else { return }
             hoveredID = hovered.id
+            hoversGroup = true
             onGroupHover?((group, hovered))
             return
         }
-        onGroupHover?(nil)
+        if hoversGroup {
+            hoversGroup = false
+            onGroupHover?(nil)
+        }
 
         guard hovered?.id != hoveredID else { return }
         hoveredID = hovered?.id
@@ -657,11 +734,11 @@ final class StripController {
 
     /// Turns wheel travel into whole steps through the queue: one icon per row of movement, so the
     /// selection keeps pace with what the strip actually looks like.
-    private func scrolled(by delta: CGFloat, precise: Bool) {
+    private func scrolled(by delta: CGFloat, precise: Bool, onMonitor monitor: CGDirectDisplayID?) {
         // A notched wheel reports a line or so per notch, far short of a row: one notch, one step.
         guard precise else {
             scrollTravel = 0
-            if delta != 0 { onScroll(delta > 0 ? 1 : -1) }
+            if delta != 0 { onScroll(delta > 0 ? 1 : -1, monitor) }
             return
         }
         let step = StripMetrics.rowHeight(prefs: store.prefs)
@@ -669,7 +746,7 @@ final class StripController {
         let steps = Int(scrollTravel / step)
         guard steps != 0 else { return }
         scrollTravel -= CGFloat(steps) * step
-        onScroll(steps)
+        onScroll(steps, monitor)
     }
 
     /// Stands in for the collapsed tile in `hoveredID`, which otherwise holds a window id.
@@ -677,6 +754,11 @@ final class StripController {
 
     private func isHiddenStack(at point: NSPoint, in strip: ScreenStrip) -> Bool {
         contentLayout(of: strip).isHiddenStack(atOffsetFromTop: offsetAlongContent(of: point, in: strip))
+    }
+
+    /// How much larger than its layout the strip is drawn: aiming mode grows it.
+    private var drawnScale: CGFloat {
+        model.aimingID != nil && model.aimInsideGroupID == nil ? store.prefs.aimingScale : 1
     }
 
     /// How far along the strip's content a point lies.
@@ -688,20 +770,28 @@ final class StripController {
         } else {
             along = point.x
         }
-        return along - contentStart(inPanelLength: mainLength(of: view.bounds), on: strip)
+        let start = contentStart(inPanelLength: mainLength(of: view.bounds), on: strip)
+        return contentLayout(of: strip).offset(atPanelPoint: along, start: start, scale: drawnScale,
+                                               fraction: store.prefs.stripAlignment.fraction)
     }
 
     /// The window under a point in the hosting view, which spans the whole edge while the strip
     /// content sits inside it wherever alignment puts it.
     private func window(at point: NSPoint, in strip: ScreenStrip) -> ManagedWindow? {
-        contentLayout(of: strip).windowIndex(atOffsetFromTop: offsetAlongContent(of: point, in: strip))
+        // The collapsed tile stands for the card on top of it, the fullscreen window, for every
+        // button as it does for a click.
+        if isHiddenStack(at: point, in: strip), let id = model.maximizedID,
+           let front = model.windows.first(where: { $0.id == id }) {
+            return front
+        }
+        return contentLayout(of: strip).windowIndex(atOffsetFromTop: offsetAlongContent(of: point, in: strip))
             .map { model.stripWindows(onMonitor: strip.state.monitorID)[$0] }
     }
 
     /// Screen rect of the strip's content — the bar itself, not the panel it floats in — so another
     /// strip can be placed in line with it.
     func contentFrame() -> (frame: NSRect, side: StripSide)? {
-        guard let strip = anchorStrip else { return nil }
+        guard let strip = groupStrip else { return nil }
         return (contentRect(inPanel: strip.panel.frame, strip: strip), side)
     }
 
@@ -724,8 +814,13 @@ final class StripController {
 
     /// Screen-space rect of one window's row, so the toast can point at that icon.
     func rowFrame(for id: CGWindowID) -> NSRect? {
-        guard let strip = anchorStrip else { return nil }
-        return rowFrame(for: id, in: strip)
+        // Each monitor's strip lists its own windows, so the strip in use may not have this one.
+        rowFramesOnEveryStrip(for: id).first
+    }
+
+    /// The entry a group's strip opens over.
+    func groupEntryFrame(for id: CGWindowID) -> NSRect? {
+        groupStrip.flatMap { rowFrame(for: id, in: $0) } ?? rowFrame(for: id)
     }
 
     /// The window's row on every strip on screen, the popup's own strip first.
@@ -751,11 +846,9 @@ final class StripController {
 
         // While aiming, the strip is drawn scaled about the end it is aligned to; the layout is
         // not, so the anchor follows the same transform or the popup drifts from its icon.
-        if model.aimingID != nil, model.aimInsideGroupID == nil {
-            let anchor = start + layout.totalHeight * prefs.stripAlignment.fraction
-            along = anchor + (along - anchor) * prefs.aimingScale
-            rowLength *= prefs.aimingScale
-        }
+        let anchor = start + layout.totalHeight * prefs.stripAlignment.fraction
+        along = anchor + (along - anchor) * drawnScale
+        rowLength *= drawnScale
 
         if side.isVertical {
             // Screen coordinates run upwards, offsets along the strip downwards.

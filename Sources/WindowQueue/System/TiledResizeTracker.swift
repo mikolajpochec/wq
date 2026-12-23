@@ -7,6 +7,8 @@ protocol TiledResizeHost: AnyObject {
     func tiledGroup(of id: CGWindowID) -> (id: Int, members: [CGWindowID])?
     /// The window's frame right now, in Cocoa screen coordinates.
     func frame(of id: CGWindowID) -> NSRect?
+    /// The window has a macOS fullscreen space of its own, or already the shape for it.
+    func isInMacOSFullscreen(_ id: CGWindowID) -> Bool
     /// The frame the tiler last asked of the window, in Cocoa screen coordinates.
     func placedFrame(of id: CGWindowID) -> NSRect?
     /// The window's room in the layout the tiler just made (the window may be smaller, centred
@@ -17,6 +19,9 @@ protocol TiledResizeHost: AnyObject {
     /// The tiled group is no more: its windows are free.
     func breakTiling(groupID: Int)
     var isMouseDown: Bool { get }
+    /// Where the left mouse button last went down, in Cocoa screen coordinates; nil when that was
+    /// on one of WindowQueue's own windows.
+    var mousePressedAt: NSPoint? { get }
     /// When the left mouse button last went up.
     var mouseReleasedAt: Date { get }
     var now: Date { get }
@@ -71,11 +76,22 @@ final class TiledResizeTracker {
     /// change to the follower is then the user's, not the tail of ours.
     private var followEnded: [CGWindowID: Date] = [:]
     private var sessions: [Int: Session] = [:]
+    /// The layout last resized by hand, and when that drag began or ended: its edges have moved from
+    /// where they were pressed, and the last of the drag, or a quick second one, may still come in.
+    private var dragged: (groupID: Int, at: Date)?
     /// The settling of a drag just ended, per group: run when due, or straight away when the next
     /// drag in the group begins (it must start from settled cells).
     private var pendingSettle: [Int: (CGWindowID?) -> Void] = [:]
     /// Bumped whenever a layout is applied or broken, so a delayed step of an older one does nothing.
     private var generation: [Int: Int] = [:]
+    /// The gap each layout was made with. The setting can have changed since.
+    private var gaps: [Int: CGFloat] = [:]
+    /// Windows in macOS fullscreen, or on their way back from it.
+    private var onVisit: Set<CGWindowID> = []
+    private var latestLook: [CGWindowID: Int] = [:]
+    private var looks = 0
+    /// How long the way back takes at most, animation included.
+    var returnDelay: TimeInterval = 1.5
 
     /// One drag of a tiled window's edge.
     struct Session {
@@ -91,7 +107,7 @@ final class TiledResizeTracker {
         /// Where it really is now.
         var latest: NSRect
         /// The mates' cells when the drag began.
-        let mates: [CGWindowID: NSRect]
+        var mates: [CGWindowID: NSRect]
         /// The cells last asked of the mates.
         var asked: [CGWindowID: NSRect] = [:]
         /// A cell the dragged window was held back to, overriding what its frame says.
@@ -109,7 +125,6 @@ final class TiledResizeTracker {
     }
 
     var isDragging: Bool { !sessions.isEmpty }
-    func session(of groupID: Int) -> Session? { sessions[groupID] }
 
     // MARK: Layout lifecycle
 
@@ -127,6 +142,7 @@ final class TiledResizeTracker {
             sessions[groupID] = nil
             pendingSettle[groupID] = nil
             generation[groupID, default: 0] += 1
+            gaps[groupID] = host.innerGap
         }
         let stamp = groupIDs.map { ($0, generation[$0] ?? 0) }
         let appliedAt = host.now
@@ -139,10 +155,81 @@ final class TiledResizeTracker {
             let mouseDown = host.isMouseDown
             for id in ids {
                 guard let group = host.tiledGroup(of: id), self.sessions[group.id] == nil else { continue }
-                let frame = mouseDown ? host.placedFrame(of: id) ?? host.frame(of: id) : host.frame(of: id)
+                self.noteVisit(id)
+                let isAway = self.onVisit.contains(id)
+                if isAway { self.lookOnceBack(id) }
+                let frame = mouseDown || isAway ? host.placedFrame(of: id) ?? host.frame(of: id) : host.frame(of: id)
                 if let frame { self.restingFrames[id] = frame }
             }
-            if !mouseDown, host.mouseReleasedAt > appliedAt { self.settleEarlyDrags(ids) }
+            if mouseDown {
+                self.catchUpOnceReleased(ids, stamp: stamp)
+            } else if host.mouseReleasedAt > appliedAt {
+                self.breakMovedEarly(ids)
+                self.settleEarlyDrags(ids)
+            }
+        }
+    }
+
+    /// A drag begun before its changes were looked at, and still held. Should it not move again, its end
+    /// brings no notice, so the button is watched for that.
+    private func catchUpOnceReleased(_ ids: [CGWindowID], stamp: [(Int, Int)]) {
+        host?.after(0.1) { [weak self] in
+            guard let self, let host = self.host, stamp.allSatisfy({ self.generation[$0.0] == $0.1 }),
+                  // One that moved again is followed to its end as any other.
+                  stamp.allSatisfy({ self.sessions[$0.0] == nil }) else { return }
+            if host.isMouseDown { return self.catchUpOnceReleased(ids, stamp: stamp) }
+            self.breakMovedEarly(ids)
+            self.settleEarlyDrags(ids)
+        }
+    }
+
+    /// A window taken out of the layout by hand in that time has ended it, as it does later on.
+    private func breakMovedEarly(_ ids: [CGWindowID]) {
+        guard let host else { return }
+        for id in ids {
+            guard let group = host.tiledGroup(of: id), let placed = host.placedFrame(of: id), let now = host.frame(of: id),
+                  !onVisit.contains(id),
+                  TiledFrameChange.between(placed, now, tolerance: TiledFrameChange.snapTolerance) == .moved
+            else { continue }
+            host.note("tiling broken by moving window \(id) while the layout settled")
+            breakTiling(group.id, members: group.members)
+        }
+    }
+
+    /// Whether the change is macOS fullscreen's, which is a visit and no move. On the way back the
+    /// frame is looked at once the window has had time to get there.
+    private func isVisiting(_ id: CGWindowID, _ host: TiledResizeHost) -> Bool {
+        // Not at every step of a drag, which the question would slow down.
+        if !sessions.isEmpty { return false }
+        if host.isInMacOSFullscreen(id) {
+            onVisit.insert(id)
+            return true
+        }
+        guard onVisit.contains(id) else { return false }
+        if host.isMouseDown {
+            onVisit.remove(id)
+            return false
+        }
+        lookOnceBack(id)
+        return true
+    }
+
+    /// The window may be in macOS fullscreen, at a time when its changes are not looked at otherwise.
+    func noteVisit(_ id: CGWindowID) {
+        guard let host, host.tiledGroup(of: id) != nil, host.isInMacOSFullscreen(id) else { return }
+        onVisit.insert(id)
+    }
+
+    private func lookOnceBack(_ id: CGWindowID) {
+        // Counted from the last sign of it, so that none looks at it halfway.
+        looks += 1
+        let look = looks
+        latestLook[id] = look
+        host?.after(returnDelay) { [weak self] in
+            guard let self, let host = self.host, self.latestLook[id] == look, self.onVisit.contains(id), !host.isInMacOSFullscreen(id) else { return }
+            self.onVisit.remove(id)
+            self.latestLook[id] = nil
+            self.frameChanged(id)
         }
     }
 
@@ -154,6 +241,7 @@ final class TiledResizeTracker {
         var byGroup: [Int: (id: CGWindowID, cell: NSRect, now: NSRect, change: CGFloat)] = [:]
         for id in ids {
             guard let group = host.tiledGroup(of: id), let cell = cells[id], let now = host.frame(of: id),
+                  !onVisit.contains(id), host.placedFrame(of: id).map({ TiledFrameChange.between($0, now) != .unchanged }) ?? true,
                   TiledFrameChange.between(cell, now) == .resized
             else { continue }
             let change = abs(now.width - cell.width) + abs(now.height - cell.height)
@@ -176,6 +264,17 @@ final class TiledResizeTracker {
             followingUntil[id] = nil
             followEnded[id] = nil
             cells[id] = nil
+            onVisit.remove(id)
+            latestLook[id] = nil
+        }
+        // A drag under way has nothing more to do with them.
+        for (group, var session) in sessions {
+            if ids.contains(session.id) { sessions[group] = nil; continue }
+            for id in ids {
+                session.mates[id] = nil
+                session.asked[id] = nil
+            }
+            sessions[group] = session.mates.isEmpty ? nil : session
         }
     }
 
@@ -207,7 +306,7 @@ final class TiledResizeTracker {
     // MARK: Frame changes
 
     func frameChanged(_ id: CGWindowID) {
-        guard let host, let group = host.tiledGroup(of: id), var now = host.frame(of: id) else { return }
+        guard let host, let group = host.tiledGroup(of: id), !isVisiting(id, host), var now = host.frame(of: id) else { return }
         if let session = sessions[group.id], id != session.id,
            host.mouseReleasedAt > session.began || !session.heldAtStart {
             // The button went up since the drag began (too briefly for the poll to see): that drag
@@ -241,7 +340,11 @@ final class TiledResizeTracker {
         followingUntil[id] = nil
         // With the user at the mouse even a nudge of an edge is a resize: the neighbours have to
         // follow it, or the next drag starts off.
+        // Once the button is up, only a press on the window's edge can have been that: a click in a
+        // window can also make its app resize it.
+        let resized = restingFrames[id] ?? cell(of: id) ?? now
         let userDrag = mouseDown || host.now.timeIntervalSince(host.mouseReleasedAt) < lateDragReport
+            && host.mousePressedAt.map { wasJustDragged(group.id) || Self.isEdge($0, of: resized) } ?? false
         // A new drag starts from the last one's settled cells; this window is already being
         // dragged (or just was), so where it is now is not where it rests.
         if userDrag, pendingSettle[group.id] != nil {
@@ -263,6 +366,7 @@ final class TiledResizeTracker {
             let startCell = cell(of: id) ?? resting
             let mates = mateCells(of: id, in: group.members)
             host.note("resizing tiled window \(id) from \(resting) cell \(startCell)\(mouseDown ? "" : " (reported late)")")
+            dragged = (group.id, host.now)
             sessions[group.id] = Session(id: id, groupID: group.id, began: host.now, heldAtStart: mouseDown,
                                          start: resting, startCell: startCell, latest: now, mates: mates)
             follow(group.id)
@@ -277,6 +381,23 @@ final class TiledResizeTracker {
         }
     }
 
+    private func wasJustDragged(_ groupID: Int) -> Bool {
+        guard let host, let dragged, dragged.groupID == groupID else { return false }
+        return host.now.timeIntervalSince(dragged.at) < 3
+    }
+
+    /// Whether a press there takes hold of the window's edge.
+    static func isEdge(_ point: NSPoint, of frame: NSRect, reach: CGFloat = 8) -> Bool {
+        frame.insetBy(dx: -reach, dy: -reach).contains(point) && !frame.insetBy(dx: reach, dy: reach).contains(point)
+    }
+
+    /// A follower gets its place only now, its app having been stuck.
+    func placedLate(_ id: CGWindowID) {
+        guard let host else { return }
+        followingUntil[id] = host.now.addingTimeInterval(followGrace)
+        followEnded[id] = nil
+    }
+
     private func breakTiling(_ groupID: Int, members: [CGWindowID]) {
         groupBroken(groupID, members: members)
         host?.breakTiling(groupID: groupID)
@@ -289,7 +410,7 @@ final class TiledResizeTracker {
     private func follow(_ groupID: Int, force: Bool = false) {
         guard let host, var session = sessions[groupID] else { return }
         let moves = TiledResize.follow(from: session.startCell, to: session.cell, others: session.mates,
-                                       gap: host.innerGap, tolerance: cellTolerance)
+                                       gap: gaps[groupID] ?? host.innerGap, tolerance: cellTolerance)
         let until = host.now.addingTimeInterval(followGrace)
         for (mate, start) in session.mates.sorted(by: { $0.key < $1.key }) {
             // One that followed earlier in the drag but no longer has to goes back where it began.
@@ -338,6 +459,7 @@ final class TiledResizeTracker {
         sessions[groupID] = nil
         // Until the settling, these are everyone's places, so a drag started straight after this
         // one begins from here, not from before this one.
+        dragged = (groupID, host.now)
         cells[session.id] = session.cell
         restingFrames[session.id] = session.latest
         for (mate, cell) in session.asked {
@@ -372,7 +494,7 @@ final class TiledResizeTracker {
     private func settle(_ ended: Session, grabbed: CGWindowID?) {
         guard let host else { return }
         var session = ended
-        let gap = host.innerGap
+        let gap = gaps[ended.groupID] ?? host.innerGap
         // How far each mate really reaches: its cell, or more where its app would not shrink.
         var reach: [(start: NSRect, now: NSRect)] = []
         for (mate, start) in session.mates {

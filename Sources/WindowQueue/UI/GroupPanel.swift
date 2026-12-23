@@ -121,6 +121,13 @@ struct GroupPanelView: View {
                              border: state.isPeek ? nil : Color.accentColor.opacity(0.55),
                              borderWidth: state.isPeek ? 1 : 1.5)
         .overlay(alignment: .topTrailing) { if state.isLocked { lockMark } }
+        // The gesture goes with the row, so nothing says that a drag is over when its window closes.
+        .onChange(of: draggingID != nil && !rowWindows.contains { $0.id == draggingID }) { _, isGone in
+            guard isGone else { return }
+            draggingID = nil
+            dragOffset = 0
+            dragTarget(nil, 0)
+        }
         // Grown from the screen edge, the way the main strip grows while aiming.
         .scaleEffect(state.scale, anchor: scaleAnchor)
         .animation(prefs.instantAiming && state.scale > 1
@@ -152,7 +159,9 @@ struct GroupPanelView: View {
     private func cascade(_ windows: [ManagedWindow]) -> some View {
         let ordered = windows.filter { $0.id == state.maximizedID } + windows.filter { $0.id != state.maximizedID }
         let covered = max(ordered.count - 1, 0)
-        let selected = ordered.contains { $0.id == state.selectedID }
+        let aimed = ordered.contains { isAimingRun ? state.aimedIDs.contains($0.id) : $0.id == state.aimingID }
+        let selected = !aimed && !isAimingRun && ordered.contains { $0.id == state.selectedID }
+        let highlight: Color? = aimed ? .orange : selected ? .accentColor : nil
         let peek = Array(ordered.prefix(StripMetrics.stackPeek))
         let middle = CGFloat(peek.count - 1) / 2
         return ZStack {
@@ -180,19 +189,23 @@ struct GroupPanelView: View {
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: StripMetrics.rowCorner(prefs: prefs), style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.28) : .clear)
+                .fill(highlight?.opacity(0.28) ?? .clear)
         )
         .overlay(
             RoundedRectangle(cornerRadius: StripMetrics.rowCorner(prefs: prefs), style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.5)
+                .strokeBorder(highlight ?? .clear, lineWidth: aimed ? 2.5 : 1.5)
         )
         .help("\(covered) window\(covered == 1 ? "" : "s") behind the fullscreen one")
         // A click on the tile is a click on the card on top of it: the fullscreen window, the one
         // the tile shows and the one the user can see.
         .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0).onEnded { _ in
+        .onPanelClick {
             if let front = ordered.first { pick(front) }
-        })
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(ordered.first?.displayTitle ?? ""), \(covered) window\(covered == 1 ? "" : "s") behind it")
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { if let front = ordered.first { pick(front) } }
     }
 
     /// Back to the main strip, in the workspace badge's place and shape: in place of the strip, the
@@ -209,8 +222,7 @@ struct GroupPanelView: View {
             .padding(4)
             .contentShape(Rectangle())
             .help("Back to the strip")
-            // The panel is never key, so a zero-distance drag is what registers a click in it.
-            .gesture(DragGesture(minimumDistance: 0).onEnded { _ in back() })
+            .onPanelClick { back() }
     }
 
     /// Tells that the cycle shortcuts go round this group only.
@@ -246,8 +258,7 @@ struct GroupPanelView: View {
             .help(lit ? (forward ? "The next step leaves the group" : "The previous step leaves the group")
                   : (forward ? "Past the last window, cycling leaves the group"
                              : "Before the first window, cycling leaves the group"))
-            // The panel is never key, so a zero-distance drag is what registers a click in it.
-            .gesture(DragGesture(minimumDistance: 0).onEnded { _ in back() })
+            .onPanelClick { back() }
     }
 
     /// Marks a window still held in a layout, exactly as the main strip marks one.
@@ -359,7 +370,13 @@ struct GroupPanelView: View {
         }
         .contentShape(Rectangle())
         .help(window.displayTitle)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(window.displayTitle)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { pick(window) }
         .offset(x: side.isVertical ? 0 : shift(of: window), y: side.isVertical ? shift(of: window) : 0)
+        .animation(window.id == draggingID || draggingID == nil ? nil
+                       : prefs.animation(.stripLayout, .easeOut(duration: 0.11)), value: dragRows?.target)
         .zIndex(window.id == draggingID ? 1 : 0)
         // The panel is never key, so a zero-distance drag is what registers a click in it. Moved
         // further, it carries the window to another place in the group. Measured in the window's
@@ -386,7 +403,8 @@ struct GroupPanelView: View {
     }
 
     private func along(_ translation: CGSize) -> CGFloat {
-        side.isVertical ? translation.height : translation.width
+        // Aiming draws the strip larger; the rows are measured, and moved, at their own size.
+        (side.isVertical ? translation.height : translation.width) / max(state.scale, 0.1)
     }
 
     /// The rows the carried window started and would land at.
@@ -417,10 +435,9 @@ struct GroupPanelView: View {
 
     private func dragChanged(_ window: ManagedWindow, by offset: CGFloat) {
         guard draggingID != nil || abs(offset) >= Self.dragThreshold else { return }
-        withAnimation(prefs.animation(.stripLayout, .easeOut(duration: 0.11))) {
-            draggingID = window.id
-            dragOffset = offset
-        }
+        draggingID = window.id
+        // The icon stays with the pointer; only the ones stepping aside for it glide.
+        dragOffset = offset
         if let place = targetPlace() { dragTarget(window, place) }
     }
 
@@ -557,6 +574,7 @@ final class GroupPanelController {
         state.aimedIDs = aimedIDs
         state.coveredIDs = coveredIDs
         state.maximizedID = maximizedID
+        if let hoveredID, !windows.contains(where: { $0.id == hoveredID }) { clearHover() }
         state.tiledNumbers = tiledNumbers
         state.showsTiledNumbers = showsTiledNumbers
         state.isLocked = locked
@@ -596,7 +614,6 @@ final class GroupPanelController {
         let panel = self.panel ?? {
             let panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize))
             panel.acceptsMouseMovedEvents = true
-            panel.acceptsMouseMovedEvents = true
             panel.contentView = hosting
             return panel
         }()
@@ -607,7 +624,7 @@ final class GroupPanelController {
         // and the panel would keep the wrong size and place until the next change.
         let scale = max(1, store.prefs.aimingScale)
         let thickness = StripMetrics.thickness(prefs: store.prefs)
-        let along = contentLength(rows: rowCount(of: windows, covered: coveredIDs) + leadingRows
+        let along = contentLength(rows: rowCount(of: windows, covered: coveredIDs, maximized: state.maximizedID) + leadingRows
                                   + state.trailingRows)
         let size = store.prefs.stripSide.isVertical
             ? NSSize(width: thickness * scale, height: along * state.scale)
@@ -708,11 +725,14 @@ final class GroupPanelController {
     private func clearHover() {
         guard hoveredID != nil else { return }
         hoveredID = nil
+        guard state.aimingID == nil else { return }
         onHover?(nil)
     }
 
     /// Names the window under the pointer, the way hovering the main strip does.
     private func pointerMoved(to point: NSPoint?) {
+        // The popup names what is aimed at meanwhile.
+        guard state.aimingID == nil else { return hoveredID = nil }
         let hovered = point.flatMap { window(at: $0) }
         guard hovered?.id != hoveredID else { return }
         hoveredID = hovered?.id
@@ -723,20 +743,20 @@ final class GroupPanelController {
     private func window(at point: NSPoint) -> ManagedWindow? {
         guard let hosting else { return nil }
         let prefs = store.prefs
-        let row = StripMetrics.rowHeight(prefs: prefs)
         let along: CGFloat
         if prefs.stripSide.isVertical {
             along = hosting.isFlipped ? point.y : hosting.bounds.height - point.y
         } else {
             along = point.x
         }
-        let offset = along - StripMetrics.padding
-        guard offset >= 0 else { return nil }
-        let index = Int(offset / (row + StripMetrics.spacing)) - leadingRows
+        guard let row = StripLayout.groupRow(atPanelPoint: along, scale: state.scale, prefs: prefs) else { return nil }
+        let index = row - leadingRows
         // Windows folded into the cascade are not rows of their own.
         // The fullscreen window shares the cascade's tile, so it is not a row of its own either.
         let folded = state.coveredIDs.isEmpty ? [] : state.coveredIDs.union([state.maximizedID].compactMap { $0 })
         let rows = state.windows.filter { !folded.contains($0.id) }
+        // The cascade comes after them and stands for the window in front of it.
+        if index == rows.count, !folded.isEmpty, let front = state.windows.first(where: { $0.id == state.maximizedID }) { return front }
         return rows.indices.contains(index) ? rows[index] : nil
     }
 
@@ -744,21 +764,33 @@ final class GroupPanelController {
     /// main strip can make space for it and the pair can be centred as one.
     /// - Parameter aiming: while aiming the strip is drawn larger, and takes more room with it.
     /// - Parameter doors: the exit doors shown at either end, which take a window's room each.
-    func length(for windows: [ManagedWindow], covered: Set<CGWindowID> = [], aiming: Bool = false,
+    /// - Parameter maximized: the fullscreen window, which shares a tile with those it covers.
+    func length(for windows: [ManagedWindow], covered: Set<CGWindowID> = [], maximized: CGWindowID? = nil, aiming: Bool = false,
                 doors: (forward: Bool, backward: Bool) = (false, false)) -> CGFloat {
         guard windows.count > 1 else { return 0 }
         let extra = (doors.forward ? 1 : 0) + (doors.backward ? 1 : 0)
-        let content = contentLength(rows: rowCount(of: windows, covered: covered) + extra)
+        let content = contentLength(rows: rowCount(of: windows, covered: covered, maximized: maximized) + extra)
         return content * (aiming ? max(1, store.prefs.aimingScale) : 1) + Self.gap
+    }
+
+    /// Whether a group's strip has a place now. The main strip steps aside over macOS fullscreen, and
+    /// this one would be left alone in the middle of it.
+    static func belongsOnScreen(hasStrip: Bool, isStripOff: Bool, isAiming: Bool) -> Bool {
+        hasStrip || isStripOff || isAiming
+    }
+
+    /// The start of something that long, kept between two edges. Too long for them, it keeps its start.
+    static func within(_ start: CGFloat, length: CGFloat, from low: CGFloat, to high: CGFloat) -> CGFloat {
+        max(min(start, high - length), low)
     }
 
     private var leadingRows: Int { state.leadingRows }
 
     /// Rows the group's strip draws: covered windows share the cascade tile, so they count as one.
-    private func rowCount(of windows: [ManagedWindow], covered: Set<CGWindowID>) -> Int {
+    private func rowCount(of windows: [ManagedWindow], covered: Set<CGWindowID>, maximized: CGWindowID?) -> Int {
         // Covered windows and the fullscreen window in front of them share one tile.
         var folded = covered
-        if !covered.isEmpty, let maximized = state.maximizedID { folded.insert(maximized) }
+        if !covered.isEmpty, let maximized { folded.insert(maximized) }
         let hidden = windows.count { folded.contains($0.id) }
         return windows.count - hidden + (hidden > 0 ? 1 : 0)
     }
@@ -777,7 +809,9 @@ final class GroupPanelController {
         let folded = state.coveredIDs.isEmpty ? [] : state.coveredIDs.union([state.maximizedID].compactMap { $0 })
         let rows = state.windows.filter { !folded.contains($0.id) }
         guard let panel, panel.isVisible,
+              // The cascade comes after the rows.
               let index = rows.firstIndex(where: { $0.id == id })
+                ?? (state.windows.contains { $0.id == id } ? rows.count : nil)
         else { return nil }
         let prefs = store.prefs
         // While the aim is in here the strip is drawn scaled, and it fills the panel along its own
@@ -851,7 +885,7 @@ final class GroupPanelController {
         if let start {
             return vertical
                 ? NSPoint(x: across, y: min(max(start, visible.minY), visible.maxY - size.height))
-                : NSPoint(x: min(max(start, visible.minX), visible.maxX - size.width), y: across)
+                : NSPoint(x: Self.within(start, length: size.width, from: visible.minX, to: visible.maxX), y: across)
         }
 
         // The panel carries spare room for aiming to grow into, and the strip inside it sits against
@@ -872,7 +906,7 @@ final class GroupPanelController {
             let ahead = strip.frame.minX - gap - size.width
             var x = before ? ahead : after
             if x < visible.minX || x + size.width > visible.maxX { x = before ? after : ahead }
-            return NSPoint(x: min(max(x, visible.minX), visible.maxX - size.width), y: y)
+            return NSPoint(x: Self.within(x, length: size.width, from: visible.minX, to: visible.maxX), y: y)
         }
     }
 }

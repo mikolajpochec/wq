@@ -81,16 +81,21 @@ enum WindowTiler {
         }
     }
 
-    /// - Parameter area: the space to fill, in Cocoa screen coordinates.
+    /// - Parameters:
+    ///   - area: the space to fill, in Cocoa screen coordinates.
+    ///   - restoresMinimized: whether a minimized window is brought back out. Only when the user
+    ///     asked for the layout; one made again by itself just gives the window its place, to come
+    ///     back to.
     /// - Returns: the windows that were placed; a window with no accessibility element — one on a
     ///   workspace not visited yet — cannot be.
     @discardableResult
     static func tile(_ windows: [ManagedWindow], layout: TileLayout, in area: NSRect,
-                     gaps: Gaps = Gaps(outer: 0, inner: 0)) -> [ManagedWindow] {
+                     gaps: Gaps = Gaps(outer: 0, inner: 0), restoresMinimized: Bool = true) -> [ManagedWindow] {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         // Each cell gives up half the inner gap on every side, so two neighbours leave a whole one
         // between them; taking that half back out of the area keeps the outer gap exactly as asked.
         let inset = gaps.outer - gaps.inner / 2
+        let givenArea = area
         let area = area.insetBy(dx: inset, dy: inset)
         // Accessibility coordinates start at the top left of the menu bar screen, y downwards.
         let top = primaryHeight - area.maxY
@@ -98,8 +103,10 @@ enum WindowTiler {
         let members = zip(windows, layout.frames).compactMap { window, unit in
             window.element.map { (window: window, element: $0, unit: unit) }
         }
+        // An app that is stuck gets its place in the plan, and its window follows once it answers.
+        let silent = AnswerCheck.silent(among: members.map(\.window.pid))
         var limits = members.map {
-            respectsSizeLimits ? WindowSizeLimits.limits(of: $0.window, element: $0.element) : .none
+            respectsSizeLimits && !silent.contains($0.window.pid) ? WindowSizeLimits.limits(of: $0.window, element: $0.element) : .none
         }
         // What the user would have each window measure, if the others can make room for it. A window
         // filling the area by itself was asked to fill it.
@@ -130,20 +137,22 @@ enum WindowTiler {
             var refused: [Int] = []
             var learnt = false
             for (index, member) in members.enumerated() {
-                if pass == 0, member.window.isMinimized {
+                let isSilent = silent.contains(member.window.pid)
+                if pass == 0, restoresMinimized, member.window.isMinimized, !isSilent {
                     member.element.setAttribute(kAXMinimizedAttribute, value: kCFBooleanFalse)
                 }
                 let asked = planned.frames[index].size
                 // A window just taken to another display is clamped to the old one for a moment:
                 // that is not the window's limit, and the checks set its size again.
-                guard let landed = setFrame(planned.frames[index], of: member.element, window: member.window),
-                      respectsSizeLimits, !landed.size.approximatelyEquals(asked),
+                guard let landed = setFrame(planned.frames[index], of: member.element, window: member.window,
+                                            isSilent: isSilent),
+                      respectsSizeLimits, SizeLimits.isRefusal(asked: asked, landed: landed.size),
                       !isCrossingDisplays(member.window.id)
                 else { continue }
                 if WindowSizeLimits.canProbe(member.window) {
                     refused.append(index)
                 } else if WindowSizeLimits.isReadable(member.window),
-                          WindowSizeLimits.learn(member.window, asked: asked, landed: landed.size) {
+                          WindowSizeLimits.learn(member.window, asked: asked, landed: landed.size, usable: usableSize(at: landed)) {
                     // Probed moments ago, and refused again all the same: what it took instead says more.
                     limits[index] = WindowSizeLimits.limits(of: member.window, element: member.element)
                     learnt = true
@@ -160,7 +169,8 @@ enum WindowTiler {
             planned = plan()
             if pass == 2 {
                 for (index, member) in members.enumerated() {
-                    setFrame(planned.frames[index], of: member.element, window: member.window)
+                    setFrame(planned.frames[index], of: member.element, window: member.window,
+                             isSilent: silent.contains(member.window.pid))
                 }
             }
         }
@@ -180,7 +190,27 @@ enum WindowTiler {
                     room: held ? NSRect(x: room.minX, y: primaryHeight - room.maxY,
                                         width: room.width, height: room.height) : nil)
         })
+        // The whole layout, not just the one window: what sizes it takes was not known either, and
+        // its neighbours may have to make room. Anything newer done to one of the windows wins.
+        let requests = members.map { currentRequest[$0.window.id] }
+        for pid in silent {
+            AnswerCheck.whenAnswering(pid) {
+                guard members.map({ currentRequest[$0.window.id] }) == requests else { return }
+                if restoresMinimized {
+                    for member in members where member.window.pid == pid && member.window.isMinimized {
+                        member.element.setAttribute(kAXMinimizedAttribute, value: kCFBooleanFalse)
+                    }
+                }
+                if members.count == 1 {
+                    tile(windows, layout: layout, in: givenArea, gaps: gaps, restoresMinimized: false)
+                } else if let id = members.first(where: { $0.window.pid == pid })?.window.id {
+                    // Whether there is still such a layout, only the queue knows.
+                    onLateAnswer?(id)
+                }
+            }
+        }
         let placed = members.map(\.window)
+        if layout.name == fillLayout { filled.formUnion(placed.map(\.id)) }
         Diagnostics.note("tiled \(placed.count)/\(windows.count) windows as \(layout.name)")
         return placed
     }
@@ -197,31 +227,53 @@ enum WindowTiler {
     /// that told something new about its limits: the layout it is in wants making again.
     static var onLateRefusal: ((CGWindowID) -> Void)?
 
+    /// The app of a window in a layout answers again, after it did not when the layout was made: the
+    /// layout wants making again, now with that window's limits, if it still stands.
+    static var onLateAnswer: ((CGWindowID) -> Void)?
+
     /// The frame request each window is currently following. A window told to go somewhere else —
     /// maximized and then restored, say — must not have the older request put back underneath it.
     private static var currentRequest: [CGWindowID: Int] = [:]
     /// The frame each window was last given, so nothing else corrects a window we just placed.
     private(set) static var placedFrames: [CGWindowID: CGRect] = [:]
+    /// Windows last placed to fill an area, on their own.
+    private static var filled: Set<CGWindowID> = []
     /// Each tiled window's room in its layout, in accessibility coordinates.
     private(set) static var placedRooms: [CGWindowID: CGRect] = [:]
     private static var lastRequest = 0
+    /// When each window's current request was made.
+    private static var requestedAt: [CGWindowID: Date] = [:]
 
     /// When to look at a tiled window again. A window that has just arrived from another
     /// workspace, or whose app animates or snaps its own frame, can accept a size and then lose the
     /// position, so the whole frame is checked a few times and set again whenever it slipped.
     private static let checkDelays: [TimeInterval] = [0.15, 0.4, 0.8, 1.5]
 
+    /// - Parameter isSilent: the app is not answering just now, so the frame is only noted down; the
+    ///   caller sees to it that the window is placed once the app answers.
     /// - Returns: where the window landed straight away.
     @discardableResult
-    private static func setFrame(_ frame: CGRect, of element: AXUIElement, window: ManagedWindow) -> CGRect? {
+    private static func setFrame(_ frame: CGRect, of element: AXUIElement, window: ManagedWindow,
+                                 isSilent: Bool) -> CGRect? {
         lastRequest += 1
         if let previous = currentRequest[window.id] { crossingRequests.remove(previous) }
         currentRequest[window.id] = lastRequest
+        requestedAt[window.id] = Date()
         placedFrames[window.id] = frame
+        filled.remove(window.id)
+        if isSilent {
+            Diagnostics.note("tiling: \(window.appName) id=\(window.id) is not answering, placed once it does")
+            return nil
+        }
+        var crosses = false
         if let from = currentFrame(of: element), let source = screenIndex(ofAX: from),
-           let target = screenIndex(ofAX: frame), source != target {
+           let target = screenIndex(ofAX: frame) {
+            crosses = source != target
+        }
+        if isArriving(crossesNow: crosses, sinceCrossing: crossedAt[window.id].map { -$0.timeIntervalSinceNow }) {
             crossingRequests.insert(lastRequest)
         }
+        if crosses { crossedAt[window.id] = Date() }
         return apply(frame, of: element, window: window, request: lastRequest, check: 0)
     }
 
@@ -231,9 +283,23 @@ enum WindowTiler {
     /// has to be asked again once the app has caught up.
     private static var crossingRequests: Set<Int> = []
 
+    /// Whether a size refused now may only be the old display's doing: the window is being taken over
+    /// to another one, or was a moment ago and the layout is already being made again.
+    static func isArriving(crossesNow: Bool, sinceCrossing: TimeInterval?) -> Bool {
+        crossesNow || (sinceCrossing ?? .infinity) < 0.6
+    }
+
+    /// When each window was last taken to another display.
+    private static var crossedAt: [CGWindowID: Date] = [:]
+
     /// Whether the window's latest frame request takes it to another display.
     static func isCrossingDisplays(_ id: CGWindowID) -> Bool {
         currentRequest[id].map(crossingRequests.contains) ?? false
+    }
+
+    /// The room on the screen holding most of a rect in accessibility coordinates.
+    private static func usableSize(at rect: CGRect) -> CGSize? {
+        screenIndex(ofAX: rect).flatMap { NSScreen.screens[safe: $0]?.visibleFrame.size }
     }
 
     /// The screen holding most of a rect in accessibility coordinates, by its place in `NSScreen.screens`.
@@ -304,6 +370,45 @@ enum WindowTiler {
         if wasEnhanced { app.setAttribute("AXEnhancedUserInterface", value: kCFBooleanTrue) }
     }
 
+    /// Whether the window is where it was asked to be, short of the size only by its app keeping to
+    /// whole rows and columns of text.
+    private static func isRounded(_ current: CGRect, from frame: CGRect) -> Bool {
+        abs(current.minX - frame.minX) <= 2 && abs(current.minY - frame.minY) <= 2
+            && !SizeLimits.isRefusal(asked: frame.size, landed: current.size)
+    }
+
+    /// What a check on a window just placed makes of it.
+    enum Landing: Equatable {
+        /// Where it belongs, and still. This is the frame to know it by.
+        case settled(CGRect)
+        /// Where it belongs as far as can be told yet.
+        case arriving
+        /// The user has taken hold of it.
+        case taken
+        /// Somewhere else.
+        case off
+    }
+
+    /// - Parameters:
+    ///   - seen: its frame at the check before.
+    ///   - isCrossing: it came from another display, where a size can be clamped to the old one for a
+    ///     while, and that looks just like rounding.
+    static func landing(asked: CGRect, seen: CGRect?, current: CGRect, isCrossing: Bool, isLast: Bool,
+                        isUserMoving: Bool) -> Landing {
+        if matches(current, asked) { return .settled(current) }
+        if isUserMoving { return .taken }
+        let isStill = seen.map { matches(current, $0) } ?? false
+        guard isRounded(current, from: asked), !isCrossing || isLast && isStill else { return .off }
+        return isStill ? .settled(current) : .arriving
+    }
+
+    /// The frame a window has taken stands in for the one it was given, so that it is known later as
+    /// ours, and a resize by hand from there as the user's.
+    private static func noteLanding(_ current: CGRect, window id: CGWindowID) {
+        guard placedFrames[id] != nil, NSEvent.pressedMouseButtons == 0 else { return }
+        placedFrames[id] = current
+    }
+
     /// Whether this is where WindowQueue itself last put the window, in accessibility coordinates.
     static func placed(_ id: CGWindowID, at frame: CGRect) -> Bool {
         guard let target = placedFrames[id] else { return false }
@@ -327,7 +432,19 @@ enum WindowTiler {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
             // A newer frame request has taken this window over.
             guard currentRequest[window.id] == request, let current = currentFrame(of: element) else { return }
-            if matches(current, frame) {
+            let sinceDrag = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDragged)
+            let sinceRequest = -(requestedAt[window.id]?.timeIntervalSinceNow ?? 0)
+            let isMoving = isUserMoving(sinceDrag: sinceDrag, sinceRequest: sinceRequest, pressed: lastPress,
+                                        pointer: lastRelease ?? CGEvent(source: nil)?.location ?? .zero,
+                                        asked: frame, window: current)
+            let landing = landing(asked: frame, seen: seen, current: current,
+                                  isCrossing: crossingRequests.contains(request),
+                                  isLast: check == checkDelays.count - 1, isUserMoving: isMoving)
+            switch landing {
+            case .taken: return
+            case .off: break
+            case .settled, .arriving:
+                if case .settled(let rest) = landing { noteLanding(rest, window: window.id) }
                 scheduleCheck(frame, of: element, window: window, request: request, check: check + 1,
                               seen: current, refusal: refusal)
                 return
@@ -343,7 +460,7 @@ enum WindowTiler {
             if respectsSizeLimits, !crossingRequests.contains(request), let refusal,
                current.size.approximatelyEquals(refusal),
                NSEvent.pressedMouseButtons == 0,
-               WindowSizeLimits.learn(window, asked: frame.size, landed: current.size) {
+               WindowSizeLimits.learn(window, asked: frame.size, landed: current.size, usable: usableSize(at: current)) {
                 onLateRefusal?(window.id)
                 return
             }
@@ -351,6 +468,61 @@ enum WindowTiler {
             let size = current.size.approximatelyEquals(frame.size) ? nil : current.size
             apply(frame, of: element, window: window, request: request, check: check + 1, refusal: size)
         }
+    }
+
+    /// Drops what is remembered about windows that are gone.
+    static func prune(keeping live: Set<CGWindowID>) {
+        let known = Set(currentRequest.keys).union(placedFrames.keys).union(placedRooms.keys)
+        let gone = known.filter {
+            isForgettable($0, live: live, sinceRequest: requestedAt[$0].map { -$0.timeIntervalSinceNow })
+        }
+        for id in gone {
+            if let request = currentRequest.removeValue(forKey: id) { crossingRequests.remove(request) }
+            requestedAt[id] = nil
+            crossedAt[id] = nil
+            placedFrames[id] = nil
+            filled.remove(id)
+            placedRooms[id] = nil
+        }
+        WindowSizeLimits.prune(keeping: live)
+    }
+
+    /// Where the mouse button last went down and came up, in accessibility coordinates; no release
+    /// while it is held.
+    private(set) static var lastPress: CGPoint?
+    private(set) static var lastRelease: CGPoint?
+
+    /// - Parameter point: nil for a press on one of WindowQueue's own windows, which is on no window
+    ///   being tiled.
+    static func noteMouse(isDown: Bool, at point: CGPoint?) {
+        if isDown {
+            lastPress = point
+            lastRelease = nil
+        } else {
+            lastRelease = point
+        }
+    }
+
+    /// Whether a window can be forgotten: it is not in the queue, and not one placed so recently that
+    /// the queue has yet to hear of it.
+    static func isForgettable(_ id: CGWindowID, live: Set<CGWindowID>, sinceRequest: TimeInterval?) -> Bool {
+        !live.contains(id) && (sinceRequest ?? .infinity) > 10
+    }
+
+    /// Whether the user has moved or resized this window by hand since a frame was asked for: there
+    /// was a drag, and it left the pointer on the window. It is then where they want it, and is left
+    /// there. A drag somewhere else, over some text or a scroll bar, says nothing about it.
+    /// - Parameters:
+    ///   - pressed: where the mouse button last went down.
+    ///   - pointer: where it was let go, or is now while still held.
+    ///   - asked: the frame the window was given; `window`: the one it has.
+    static func isUserMoving(sinceDrag: TimeInterval, sinceRequest: TimeInterval, pressed: CGPoint? = nil,
+                             pointer: CGPoint, asked: CGRect = .null, window: CGRect) -> Bool {
+        // A resize can leave the pointer a little outside the edge it was holding.
+        guard sinceDrag < sinceRequest else { return false }
+        func isOn(_ frame: CGRect, _ point: CGPoint) -> Bool { frame.insetBy(dx: -8, dy: -8).contains(point) }
+        if let pressed, isOn(asked, pressed) || isOn(window, pressed) { return true }
+        return isOn(window, pointer)
     }
 
     private static func currentFrame(of element: AXUIElement) -> CGRect? {
@@ -368,7 +540,7 @@ enum WindowTiler {
     /// Fills the area with one window, as a maximize does.
     @discardableResult
     static func fill(_ window: ManagedWindow, in area: NSRect, gaps: Gaps = Gaps(outer: 0, inner: 0)) -> Bool {
-        let layout = TileLayout(name: "Maximize", frames: [CGRect(x: 0, y: 0, width: 1, height: 1)])
+        let layout = TileLayout(name: fillLayout, frames: [CGRect(x: 0, y: 0, width: 1, height: 1)])
         return !tile([window], layout: layout, in: area, gaps: gaps).isEmpty
     }
 
@@ -399,12 +571,26 @@ enum WindowTiler {
         return Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
     }
 
+    /// The same, front to back.
+    static func frontToBackIDs() -> [CGWindowID] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+    }
+
     /// Puts a window back where it was, in Cocoa screen coordinates.
     static func restore(_ window: ManagedWindow, to frame: NSRect) {
         guard let element = window.element else { return }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let target = CGRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
-        setFrame(target, of: element, window: window)
+        let isSilent = AnswerCheck.silent(among: [window.pid]).contains(window.pid)
+        setFrame(target, of: element, window: window, isSilent: isSilent)
+        guard isSilent else { return }
+        let request = currentRequest[window.id]
+        AnswerCheck.whenAnswering(window.pid) {
+            guard currentRequest[window.id] == request else { return }
+            restore(window, to: frame)
+        }
     }
 
     /// The window's room in the layout it was last tiled into, in Cocoa screen coordinates.
@@ -414,11 +600,27 @@ enum WindowTiler {
         return NSRect(x: room.minX, y: primaryHeight - room.maxY, width: room.width, height: room.height)
     }
 
+    private static let fillLayout = "Maximize"
+
+    /// The frame a window got when it was made to fill an area, unless it has been placed otherwise
+    /// since. Smaller than the area for one that does not grow so far.
+    static func filledFrame(of id: CGWindowID) -> NSRect? {
+        filled.contains(id) ? placedFrame(of: id) : nil
+    }
+
     /// The frame WindowQueue last asked of the window, in Cocoa screen coordinates.
     static func placedFrame(of id: CGWindowID) -> NSRect? {
         guard let frame = placedFrames[id] else { return nil }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         return NSRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
+    }
+
+    /// A window's place is this now, whether or not its app is able to take it yet.
+    static func expect(_ id: CGWindowID, at frame: NSRect) {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        placedFrames[id] = CGRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
+        filled.remove(id)
+        currentRequest[id] = nil
     }
 
     /// Sets a window's frame once, in Cocoa screen coordinates, with no checks or retries: for a
@@ -429,8 +631,6 @@ enum WindowTiler {
         guard let element = window.element else { return nil }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let target = CGRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
-        placedFrames[window.id] = target
-        currentRequest[window.id] = nil
         var size = target.size
         var origin = target.origin
         guard let sizeValue = AXValueCreate(.cgSize, &size),

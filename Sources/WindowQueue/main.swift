@@ -11,7 +11,10 @@ if let flag = arguments.firstIndex(of: "--render"), arguments.count > flag + 2 {
     switch arguments[flag + 1] {
     case "readme": ReadmeRenderer.render(to: directory)
     case "tour": TourWindowController.render(store: PreferencesStore(), to: directory)
-    case "settings": SettingsWindowController.render(store: PreferencesStore(), to: directory)
+    case "settings":
+        let commands = CustomCommandStore()
+        commands.reload()
+        SettingsWindowController.render(store: PreferencesStore(), commands: commands, to: directory)
     case "update": UpdateWindowController.render(to: directory)
     case "whatsnew": WhatsNewWindowController.render(store: PreferencesStore(), to: directory)
     default:

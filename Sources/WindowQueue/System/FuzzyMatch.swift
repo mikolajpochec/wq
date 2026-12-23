@@ -21,14 +21,21 @@ enum FuzzyMatch {
         let terms = query.split(separator: " ").map(String.init)
         guard !terms.isEmpty else { return 0 }
 
-        let haystack = Array(candidate.lowercased())
+        let haystack = Array(plain(candidate))
         var total = 0
         for term in terms {
-            guard let score = scoreTerm(Array(term.lowercased()), in: haystack) else { return nil }
+            guard let score = scoreTerm(Array(plain(term)), in: haystack) else { return nil }
             total += score
         }
         // Among equally good matches, prefer the shorter title.
         return total - haystack.count / 20
+    }
+
+    /// Letters without case or accents, so "zrodlo" finds "Źródło". A few letters have a stroke that
+    /// is no accent to Unicode.
+    private static func plain(_ text: String) -> String {
+        String(text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .map { ["ł": "l", "ø": "o", "đ": "d"][$0] ?? $0 })
     }
 
     private static func scoreTerm(_ needle: [Character], in haystack: [Character]) -> Int? {

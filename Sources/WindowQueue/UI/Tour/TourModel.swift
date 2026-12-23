@@ -133,6 +133,13 @@ final class TourModel: ObservableObject {
 
     var prefs: Preferences { store.prefs }
 
+    /// Starts anew on `page`, as when the window is opened again. No tip counts as done, or the
+    /// tour would have none left to move on to.
+    func start(at page: TourPage = .welcome, scheduled: Bool = true) {
+        finishedTips = []
+        show(page, scheduled: scheduled)
+    }
+
     /// - Parameter scheduled: off, the demo is only marked as playing and its steps are left for
     ///   the caller to `run` — for rendering the tour without timers.
     func show(_ page: TourPage, scheduled: Bool = true) {
@@ -274,7 +281,7 @@ final class TourModel: ObservableObject {
                     preview: [.wait(1), .action(.declutter), .wait(2.6)]),
             TourTip(id: "capture", symbol: "camera.viewfinder", title: "Picture or video",
                     goals: [.init(keys: combo(.screenshotWindow), event: .pictured), .init(keys: combo(.toggleRecording), event: .videoSaved)],
-                    text: "\(combo(.screenshotWindow)) takes a picture, \(combo(.toggleRecording)) starts and stops a video — of the one window, not the screen.",
+                    text: "\(combo(.screenshotWindow)) takes a picture, \(combo(.toggleRecording)) starts and stops a video, of the one window, not the screen.",
                     hint: "\(combo(.screenshotWindow)), then \(combo(.toggleRecording)) to start and stop",
                     setup: SimSetup(windows: [.safari, .notes, .terminal]),
                     preview: [.wait(0.8), .action(.screenshotWindow), .wait(1.5), .action(.toggleRecording), .wait(2.4),

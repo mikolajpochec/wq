@@ -21,12 +21,52 @@ enum WindowFocuser {
     /// Attempt after which we stop waiting for the app to change Space on its own.
     private static let forceSpaceSwitchAttempt = 3
 
-    /// Identifies the current focus request; an older loop sees a stale token and gives up.
-    private static var generation: UInt64 = 0
+    /// Identifies the current focus request; an older loop sees a stale token and gives up. Written
+    /// on the main thread, read from the apps' queues too.
+    private static var generation: UInt64 {
+        get { lock.withLock { currentGeneration } }
+        set { lock.withLock { currentGeneration = newValue } }
+    }
+    /// Goes up with every request, so a caller can tell whether another has been made since.
+    static var requestCount: UInt64 { generation }
+    private static var currentGeneration: UInt64 = 0
+    private static let lock = NSLock()
     /// Whether the request in flight should bring the pointer along.
     private static var warpCursor = false
     /// Remaining ⌘` presses allowed for the running request.
     private static var cyclePressBudget = 0
+
+    /// The app in front when the running request was made, those asked for lately, and whether the
+    /// request went to another desktop.
+    private static var frontAtRequest: pid_t?
+    private static var askedLately: [(pid: pid_t, at: TimeInterval)] = []
+    private static var travelled = false
+
+    /// The target's app has been in front since the request.
+    private static var hasBeenInFront = false
+
+    private static func noteAsked(_ pid: pid_t) {
+        guard pid != getpid() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        askedLately = askedLately.filter { now - $0.at < 3 } + [(pid, now)]
+    }
+    /// Windows with a higher id were opened after the running request.
+    private static var newestAtRequest: CGWindowID = 0
+
+    /// Whether the window can still be brought up. One minimized, or of a hidden app, is not on display
+    /// until it is.
+    private static func exists(_ window: ManagedWindow) -> Bool {
+        window.isMinimized || SpacesBridge.shared.isOrderedIn(window.id) != false
+            || NSRunningApplication(processIdentifier: window.pid)?.isHidden == true
+    }
+
+    /// How many looks in a row have not found the window on display.
+    private static var misses = 0
+
+    private static func noteMisses(of window: ManagedWindow) -> Int {
+        misses = exists(window) ? 0 : misses + 1
+        return misses
+    }
 
     /// The window a focus request is currently trying to reach.
     ///
@@ -34,6 +74,16 @@ enum WindowFocuser {
     /// ignored, so that an app reporting its old window mid-transition cannot drag the queue's
     /// selection back with it.
     private(set) static var pendingTargetID: CGWindowID?
+
+    /// Gives up on the request in flight: the user is off somewhere else, and checking up on it
+    /// would bring its window back in front of them.
+    static func cancel() {
+        generation &+= 1
+        // On its way to another desktop, it would arrive there with nobody left to take the keyboard.
+        if pendingTargetID != nil { SpaceSwitcher.cancelJump() }
+        pendingTargetID = nil
+        cyclePressBudget = 0
+    }
 
     /// - Parameters:
     ///   - workspaceIndex: 1-based workspace the window sits on, when known.
@@ -44,7 +94,14 @@ enum WindowFocuser {
         generation &+= 1
         let token = generation
         pendingTargetID = window.id
+        frontAtRequest = RunningApps.frontmostPID
+        noteAsked(window.pid)
+        // Asked for right after a switch, too, macOS may still bring forward an app of its own choice.
+        travelled = SpaceSwitcher.isSettlingIn
+        hasBeenInFront = false
         cyclePressBudget = max(0, siblingCount - 1) * 2
+        newestAtRequest = SpacesBridge.newestWindowID()
+        misses = 0
 
         if Diagnostics.isEnabled {
             Diagnostics.note("focus \(window.appName) id=\(window.id) element=\(window.element != nil) siblings=\(siblingCount)")
@@ -52,7 +109,10 @@ enum WindowFocuser {
 
         // The window's frame is known before it comes forward — even on another workspace — so the
         // pointer goes there with the key press rather than after the focus has been confirmed.
-        if warpCursor { warp(to: window) }
+        if warpCursor {
+            pointerLeft = serverFrame(of: window.id).map { CGPoint(x: $0.midX, y: $0.midY) } ?? currentPointer()
+            warp(to: window)
+        }
 
         // Activating an app only takes macOS to its workspace when "switch to a Space with open
         // windows for the application" is on, and many people turn it off. So a window on another
@@ -67,6 +127,7 @@ enum WindowFocuser {
                guard token == generation else { return }
                bringForward(window, workspaceIndex: workspaceIndex, token: token)
            }) {
+            travelled = true
             return
         }
         bringForward(window, workspaceIndex: workspaceIndex, token: token)
@@ -80,9 +141,10 @@ enum WindowFocuser {
         // Electron app — and only have to order the window forward and settle its focus. A
         // minimized window is not on screen for the WindowServer to front; it is restored first.
         let fronted = !window.isMinimized && bringToFront(pid: window.pid, windowID: window.id)
-        if let element = window.element,
-           raise(element, appElement: appElement, wasMinimized: window.isMinimized, fronted: fronted) {
-            // Raised through the element; nothing else needed.
+        if let element = window.element {
+            raise(element, of: window, token: token, fronted: fronted) {
+                if !fronted { activate(window, appElement: appElement) }
+            }
         } else if !fronted {
             activate(window, appElement: appElement)
         }
@@ -124,6 +186,7 @@ enum WindowFocuser {
         guard let setFrontProcess, let postEventRecord, let processForPID else { return false }
         var target = ProcessSerialNumber()
         guard processForPID(window.pid, &target) == 0 else { return false }
+        noteAsked(window.pid)
 
         if RunningApps.frontmostPID == window.pid,
            let focused = AXPrivate.application(window.pid)
@@ -142,9 +205,16 @@ enum WindowFocuser {
         // Some applications ignore the synthesized records and keep the keyboard on whichever of
         // their windows had it — Ghostty among them. Asking through accessibility as well moves the
         // focus inside the app, and unlike `AXRaise` it does not bring the window forward.
+        // On the app's queue, since a busy one takes its time over each call.
         if let element = window.element ?? WindowSpaceMover.element(for: window) {
-            element.setAttribute(kAXFocusedAttribute, value: kCFBooleanTrue)
-            AXPrivate.application(window.pid).setAttribute(kAXFocusedWindowAttribute, value: element)
+            let token = generation
+            queue(for: window.pid).async {
+                AXUIElementSetMessagingTimeout(element, AXPrivate.messagingTimeout)
+                guard token == generation else { return }
+                element.setAttribute(kAXFocusedAttribute, value: kCFBooleanTrue)
+                guard token == generation else { return }
+                AXPrivate.application(window.pid).setAttribute(kAXFocusedWindowAttribute, value: element)
+            }
         }
         Diagnostics.note("focus without raise \(window.appName) id=\(window.id)")
         if Diagnostics.isEnabled {
@@ -171,18 +241,17 @@ enum WindowFocuser {
         guard processForPID(pid, &target) == 0,
               setFrontProcess(&target, windowID, userGeneratedMode) == 0
         else { return false }
+        noteAsked(pid)
         makeKeyWindow(windowID, process: &target, post: postEventRecord)
         return true
     }
 
     /// Whether the window really has the keyboard: its application is in front and it is the one
-    /// that application says is focused.
+    /// that application says is focused. A dialog of the app that keeps the keyboard counts as the
+    /// window, even one with its own place in the queue: asking again and again would only fight it.
     static func isFocused(_ window: ManagedWindow) -> Bool {
         guard RunningApps.frontmostPID == window.pid else { return false }
-        let focused = AXPrivate.application(window.pid)
-            .attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
-            .flatMap(AXPrivate.windowID(of:))
-        return focused == window.id
+        return FocusedWindow.of(pid: window.pid, isQueued: { $0 == window.id }) == window.id
     }
 
     /// Focus handed between two windows of the app in front: 0x01 gains it, 0x02 resigns it.
@@ -215,29 +284,65 @@ enum WindowFocuser {
         }
     }
 
-    /// - Returns: whether the element still accepted the raise. A cached element goes stale when
-    ///   its window is recreated, and every call then fails silently.
-    @discardableResult
-    private static func raise(_ element: AXUIElement, appElement: AXUIElement,
-                              wasMinimized: Bool, fronted: Bool = false) -> Bool {
-        // Window elements do not inherit the application's bounded timeout; a hung app would
-        // otherwise hold every call below for the system default of several seconds.
-        AXUIElementSetMessagingTimeout(element, AXPrivate.messagingTimeout)
-        if wasMinimized {
-            element.setAttribute(kAXMinimizedAttribute, value: kCFBooleanFalse)
+    /// One queue for each app being focused, so that what it is told and asked keeps its order. Each
+    /// call waits for the app, up to a quarter of a second when it is busy; made on the main thread,
+    /// the four a raise takes froze the strip and the next key press for a whole second.
+    private static var appQueues: [pid_t: DispatchQueue] = [:]
+
+    private static func queue(for pid: pid_t) -> DispatchQueue {
+        if let queue = appQueues[pid] { return queue }
+        if appQueues.count > 30 { appQueues = [:] }
+        let queue = DispatchQueue(label: "com.mpochec.windowqueue.focus.\(pid)", qos: .userInteractive)
+        appQueues[pid] = queue
+        return queue
+    }
+
+    /// Orders the window forward through its element. Stops short once a newer request takes over.
+    /// - Parameter refused: on the main thread, when the element did not accept the raise. A cached
+    ///   element goes stale when its window is recreated, and every call then fails silently.
+    private static func raise(_ element: AXUIElement, of window: ManagedWindow, token: UInt64,
+                              fronted: Bool = false, refused: @escaping () -> Void) {
+        let wasMinimized = window.isMinimized
+        queue(for: window.pid).async {
+            let appElement = AXPrivate.application(window.pid)
+            // Window elements do not inherit the application's bounded timeout; a hung app would
+            // otherwise hold every call below for the system default of several seconds.
+            AXUIElementSetMessagingTimeout(element, AXPrivate.messagingTimeout)
+            var raised = false
+            let steps: [() -> Void] = [
+                { if wasMinimized { element.setAttribute(kAXMinimizedAttribute, value: kCFBooleanFalse) } },
+                { element.setAttribute(kAXMainAttribute, value: kCFBooleanTrue) },
+                { element.setAttribute(kAXFocusedAttribute, value: kCFBooleanTrue) },
+                { raised = element.perform(kAXRaiseAction) },
+                { appElement.setAttribute(kAXFocusedWindowAttribute, value: element) },
+                // Already in front through the WindowServer; asking the app as well is one more wait.
+                { if !fronted { appElement.setAttribute(kAXFrontmostAttribute, value: kCFBooleanTrue) } },
+            ]
+            for step in steps {
+                guard token == generation else { return }
+                step()
+            }
+            guard !raised else { return }
+            DispatchQueue.main.async {
+                guard token == generation else { return }
+                refused()
+            }
         }
-        element.setAttribute(kAXMainAttribute, value: kCFBooleanTrue)
-        element.setAttribute(kAXFocusedAttribute, value: kCFBooleanTrue)
-        let raised = element.perform(kAXRaiseAction)
-        appElement.setAttribute(kAXFocusedWindowAttribute, value: element)
-        // Already in front through the WindowServer; asking the app as well is one more wait.
-        if !fronted { appElement.setAttribute(kAXFrontmostAttribute, value: kCFBooleanTrue) }
-        return raised
     }
 
     private static func activate(_ window: ManagedWindow, appElement: AXUIElement) {
         NSRunningApplication(processIdentifier: window.pid)?.activate()
         appElement.setAttribute(kAXFrontmostAttribute, value: kCFBooleanTrue)
+    }
+
+    /// Called when a request gives way to another window or app, or fails, for the selection to go to
+    /// where the keyboard is.
+    static var onGivenUp: (() -> Void)?
+
+    private static func giveUp(token: UInt64) {
+        guard token == generation else { return }
+        finish(token: token)
+        onGivenUp?()
     }
 
     private static func finish(token: UInt64, window: ManagedWindow? = nil) {
@@ -249,11 +354,22 @@ enum WindowFocuser {
         // from the Dock, say — gets it once more, but a pointer already on it stays where it is.
         if warpCursor, let window {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard let frame = serverFrame(of: window.id), !frame.contains(currentPointer()) else { return }
+                guard followsLate(isLatest: token == generation, frame: serverFrame(of: window.id),
+                                  pointer: currentPointer(), left: pointerLeft) else { return }
                 warp(to: window)
             }
         }
     }
+
+    /// Whether the pointer goes to the window once more after the focus is settled. Not when something
+    /// else was asked for since, nor when the user has moved it from where it was left.
+    static func followsLate(isLatest: Bool, frame: CGRect?, pointer: CGPoint, left: CGPoint?) -> Bool {
+        guard isLatest, let frame, !frame.contains(pointer) else { return false }
+        return left.map { hypot($0.x - pointer.x, $0.y - pointer.y) < 3 } ?? true
+    }
+
+    /// Where the pointer was put, or stayed, as the focus was asked for.
+    private static var pointerLeft: CGPoint?
 
     /// Puts the pointer in the middle of the window, so the cursor ends up where the user is
     /// looking rather than stranded on whatever screen they came from.
@@ -280,10 +396,59 @@ enum WindowFocuser {
         return frame
     }
 
+    /// What a look at the app says about a focus under way.
+    enum Progress {
+        case landed, unknowable, notYet
+        /// The window has closed.
+        case gone
+        /// The window is not on display this once, as on its way into fullscreen. Look again.
+        case missing
+        /// The app has put a window opened since the request in front.
+        case superseded
+    }
+
+    /// - Parameters:
+    ///   - focused: the window the app says is focused.
+    ///   - listed: how many windows it lists.
+    static func progress(target: CGWindowID, focused: CGWindowID?, listed: Int, isFrontmost: Bool,
+                         attempt: Int, misses: Int = 0, focusedIsNew: Bool = false) -> Progress {
+        // The app's own focused window is not enough: an activation requested for an earlier
+        // window in a quick run of presses can land after ours and put a different app in
+        // front, while this app still reports our window as its focused one.
+        guard misses == 0 else { return misses > 1 ? .gone : .missing }
+        guard isFrontmost else { return .notYet }
+        if focused == target { return .landed }
+        if focusedIsNew { return .superseded }
+        // Some applications (Spotify and other Chromium shells) expose neither a window list
+        // nor a focused window, so there is no way to confirm the result and nothing further to
+        // try. Once the app is frontmost and has had its chance to change Space, treat that as
+        // done rather than looping until the attempt budget runs out and fighting the user.
+        return focused == nil && listed == 0 && attempt >= forceSpaceSwitchAttempt ? .unknowable : .notYet
+    }
+
+    /// Asks the app which window it is in and which it has, and hands the answers to the main thread,
+    /// unless a newer request has taken over by then.
+    private static func look(at window: ManagedWindow, token: UInt64,
+                             then body: @escaping (_ focused: CGWindowID?, _ listed: Int, _ match: AXUIElement?) -> Void) {
+        queue(for: window.pid).async {
+            guard token == generation else { return }
+            let app = AXPrivate.application(window.pid)
+            let focused = FocusedWindow.of(app, isQueued: { $0 == window.id })?.id
+            // Only looked through when the focus is not there yet.
+            let windows = focused == window.id ? nil : app.attribute(kAXWindowsAttribute, as: [AXUIElement].self)
+            let match = windows?.first { AXPrivate.windowID(of: $0) == window.id }
+            DispatchQueue.main.async {
+                guard token == generation else { return }
+                body(focused, windows?.count ?? 0, match)
+            }
+        }
+    }
+
     private static func verify(_ window: ManagedWindow, workspaceIndex: Int?,
                                token: UInt64, attempt: Int) {
         guard attempt < maxAttempts else {
-            finish(token: token)
+            // The selection goes back to where the keyboard is.
+            giveUp(token: token)
             return
         }
 
@@ -291,58 +456,66 @@ enum WindowFocuser {
             // A newer request has taken over; stop competing with it.
             guard token == generation else { return }
 
-            let appElement = AXPrivate.application(window.pid)
-            let focusedID = appElement.attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
-                .flatMap { AXPrivate.windowID(of: $0) }
-
-            if Diagnostics.isEnabled {
-                let listed = appElement.attribute(kAXWindowsAttribute, as: [AXUIElement].self)?.count ?? -1
-                let front = RunningApps.frontmostPID ?? -1
-                Diagnostics.note("  verify #\(attempt) target=\(window.id) focused=\(focusedID.map(String.init) ?? "nil") axWindows=\(listed) front=\(front)")
-            }
-            // The app's own focused window is not enough: an activation requested for an earlier
-            // window in a quick run of presses can land after ours and put a different app in
-            // front, while this app still reports our window as its focused one.
-            let isFrontmostApp = RunningApps.frontmostPID == window.pid
-            if focusedID == window.id, isFrontmostApp {
-                confirm(window, workspaceIndex: workspaceIndex, token: token)
-                return
-            }
-
-            // Some applications — Spotify and other Chromium shells — expose neither a window list
-            // nor a focused window, so there is no way to confirm the result and nothing further to
-            // try. Once the app is frontmost and has had its chance to change Space, treat that as
-            // done rather than looping until the attempt budget runs out and fighting the user.
-            let listedCount = appElement.attribute(kAXWindowsAttribute, as: [AXUIElement].self)?.count ?? 0
-            let isFrontmost = RunningApps.frontmostPID == window.pid
-            if focusedID == nil, listedCount == 0, isFrontmost, attempt >= forceSpaceSwitchAttempt {
-                finish(token: token, window: window)
-                return
-            }
-
-            // Activating an app usually makes macOS follow it to its Space, but not every app
-            // cooperates. Fall back to the system's own ⌃N shortcut. (The private SkyLight call
-            // does move Spaces, but leaves the WindowServer drawing several desktops at once.)
-            if attempt == forceSpaceSwitchAttempt,
-               let index = workspaceIndex,
-               let target = window.spaceID,
-               SpacesBridge.shared.userSpaceIDs.contains(target),
-               !SpacesBridge.shared.isShowing(target) {
-                SpaceSwitcher.sendSystemShortcut(index: index)
-            }
-
-            if let windows = appElement.attribute(kAXWindowsAttribute, as: [AXUIElement].self),
-               let match = windows.first(where: { AXPrivate.windowID(of: $0) == window.id }) {
-                if !raise(match, appElement: appElement, wasMinimized: window.isMinimized) {
-                    activate(window, appElement: appElement)
+            look(at: window, token: token) { focused, listed, match in
+                let progress = progress(target: window.id, focused: focused, listed: listed,
+                                        isFrontmost: RunningApps.frontmostPID == window.pid, attempt: attempt,
+                                        misses: noteMisses(of: window), focusedIsNew: (focused ?? 0) > newestAtRequest)
+                if Diagnostics.isEnabled {
+                    let front = RunningApps.frontmostPID ?? -1
+                    Diagnostics.note("  verify #\(attempt) target=\(window.id) focused=\(focused.map(String.init) ?? "nil") axWindows=\(listed) front=\(front)")
                 }
-            } else if attempt >= forceSpaceSwitchAttempt {
-                activate(window, appElement: appElement)
-                cycleWindows(of: window, appElement: appElement)
+                let isInFront = RunningApps.frontmostPID == window.pid
+                if isInFront { hasBeenInFront = true }
+                switch progress {
+                case .landed: confirm(window, workspaceIndex: workspaceIndex, token: token)
+                case .unknowable: finish(token: token, window: window)
+                case .gone: finish(token: token)
+                case .missing: verify(window, workspaceIndex: workspaceIndex, token: token, attempt: attempt + 1)
+                case .superseded: giveUp(token: token)
+                case .notYet:
+                    guard isInFront || !hasBeenInFront || isLate(for: window) else { return giveUp(token: token) }
+                    tryAgain(window, match: match, workspaceIndex: workspaceIndex, token: token, attempt: attempt)
+                    verify(window, workspaceIndex: workspaceIndex, token: token, attempt: attempt + 1)
+                }
             }
-
-            verify(window, workspaceIndex: workspaceIndex, token: token, attempt: attempt + 1)
         }
+    }
+
+    /// - Parameter match: the window as its app lists it now.
+    private static func tryAgain(_ window: ManagedWindow, match: AXUIElement?, workspaceIndex: Int?,
+                                 token: UInt64, attempt: Int) {
+        // Activating an app usually makes macOS follow it to its Space, but not every app
+        // cooperates. Fall back to the system's own ⌃N shortcut. (The private SkyLight call
+        // does move Spaces, but leaves the WindowServer drawing several desktops at once.)
+        if attempt == forceSpaceSwitchAttempt,
+           let index = workspaceIndex,
+           let target = window.spaceID,
+           SpacesBridge.shared.userSpaceIDs.contains(target),
+           !SpacesBridge.shared.isShowing(target) {
+            SpaceSwitcher.sendSystemShortcut(index: index)
+        }
+        let appElement = AXPrivate.application(window.pid)
+        if let match {
+            raise(match, of: window, token: token) { activate(window, appElement: appElement) }
+        } else if attempt >= forceSpaceSwitchAttempt {
+            activate(window, appElement: appElement)
+            cycleWindows(of: window, appElement: appElement)
+        }
+    }
+
+    /// Whether the app now in front got there by an activation asked for earlier, and not by the user.
+    /// - Parameters:
+    ///   - before: the app in front when the focus was asked for.
+    ///   - asked: the apps WindowQueue brought forward lately.
+    ///   - travelled: the focus went to another desktop, where macOS brings an app forward itself.
+    static func isLateActivation(front: pid_t?, target: pid_t, before: pid_t?, asked: [pid_t], travelled: Bool) -> Bool {
+        guard let front, !travelled else { return true }
+        return front == target || front == before || asked.contains(front)
+    }
+
+    private static func isLate(for window: ManagedWindow) -> Bool {
+        isLateActivation(front: RunningApps.frontmostPID, target: window.pid, before: frontAtRequest,
+                         asked: askedLately.map(\.pid), travelled: travelled)
     }
 
     /// Looks once more a moment after focus seemed to land, because a late activation from an
@@ -350,21 +523,30 @@ enum WindowFocuser {
     private static func confirm(_ window: ManagedWindow, workspaceIndex: Int?, token: UInt64) {
         DispatchQueue.main.asyncAfter(deadline: .now() + confirmDelay) {
             guard token == generation else { return }
-            let isFrontmostApp = RunningApps.frontmostPID == window.pid
-            let focusedID = AXPrivate.application(window.pid)
-                .attribute(kAXFocusedWindowAttribute, as: AXUIElement.self)
-                .flatMap { AXPrivate.windowID(of: $0) }
-            if isFrontmostApp, focusedID == window.id {
-                finish(token: token, window: window)
-                return
+            look(at: window, token: token) { focused, _, _ in
+                if RunningApps.frontmostPID == window.pid, focused == window.id {
+                    finish(token: token, window: window)
+                    return
+                }
+                guard noteMisses(of: window) == 0 else {
+                    return verify(window, workspaceIndex: workspaceIndex, token: token, attempt: forceSpaceSwitchAttempt + 1)
+                }
+                if RunningApps.frontmostPID == window.pid, let focused, focused > newestAtRequest {
+                    return giveUp(token: token)
+                }
+                guard isLate(for: window) else {
+                    Diagnostics.note("focus of \(window.id) left for another app")
+                    return giveUp(token: token)
+                }
+                Diagnostics.note("focus of \(window.id) was taken back; retrying")
+                let appElement = AXPrivate.application(window.pid)
+                if let element = window.element {
+                    raise(element, of: window, token: token) { activate(window, appElement: appElement) }
+                } else {
+                    activate(window, appElement: appElement)
+                }
+                verify(window, workspaceIndex: workspaceIndex, token: token, attempt: forceSpaceSwitchAttempt + 1)
             }
-            Diagnostics.note("focus of \(window.id) was taken back; retrying")
-            let appElement = AXPrivate.application(window.pid)
-            let raised = window.element.map {
-                raise($0, appElement: appElement, wasMinimized: window.isMinimized)
-            } ?? false
-            if !raised { activate(window, appElement: appElement) }
-            verify(window, workspaceIndex: workspaceIndex, token: token, attempt: forceSpaceSwitchAttempt + 1)
         }
     }
 

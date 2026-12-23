@@ -43,10 +43,20 @@ final class UpdateChecker {
             guard let self, self.timer != nil else { return }
             self.check(userAsked: false)
         }
-        timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
-            self?.check(userAsked: false)
+        timer = Timer.scheduledTimer(withTimeInterval: 60 * 60, repeats: true) { [weak self] _ in
+            // Only one that got an answer counts, so offline it is tried again an hour on.
+            let last = UserDefaults.standard.object(forKey: Self.lastCheckKey) as? Date
+            if Self.isDue(lastCheck: last, now: Date()) { self?.check(userAsked: false) }
         }
     }
+
+    /// Whether a day has gone by. Timers stand still while the Mac sleeps, so the date decides.
+    static func isDue(lastCheck: Date?, now: Date) -> Bool {
+        guard let lastCheck else { return true }
+        return lastCheck > now || now.timeIntervalSince(lastCheck) >= interval
+    }
+
+    private static let lastCheckKey = "updateChecker.lastCheck.v1"
 
     func stop() {
         timer?.invalidate()
@@ -68,15 +78,10 @@ final class UpdateChecker {
                     if userAsked {
                         self.onFailure?(error?.localizedDescription
                                         ?? (status == 200 ? "No release found on GitHub" : "GitHub answered \(status); try again later"))
-                    } else if self.timer != nil {
-                        // Offline, or GitHub having a moment: an hour on, not a day.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 60 * 60) { [weak self] in
-                            guard let self, self.timer != nil else { return }
-                            self.check(userAsked: false)
-                        }
                     }
                     return
                 }
+                UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
                 let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
                 Diagnostics.note("update check: latest is \(version), this is \(Self.currentVersion)")
                 guard Self.isVersion(version, newerThan: Self.currentVersion) else {

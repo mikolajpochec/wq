@@ -29,28 +29,36 @@ final class MenuKeyMapper {
         grabber.end()
     }
 
+    /// Tells the replayed presses from the user's own.
+    private static let replayMark: Int64 = 0x5751_4D4B // 'WQMK'
+
     private static let upArrow: CGKeyCode = 126
     private static let downArrow: CGKeyCode = 125
     private static let returnKey: CGKeyCode = 36
 
-    private func handle(_ event: CGEvent) -> Bool {
+    /// The key a press stands for in the menu, or nil for one to leave alone.
+    func replacement(for event: CGEvent) -> CGKeyCode? {
+        // One of the presses replayed below, on its way back through the tap to the menu.
+        guard event.getIntegerValueField(.eventSourceUserData) != Self.replayMark else { return nil }
         let code = event.keyCode
-        let replacement: CGKeyCode
         // Up wins when both shortcuts share a key (they differ only by modifiers in some setups).
-        if upCodes.contains(code) {
-            replacement = Self.upArrow
-        } else if downCodes.contains(code) {
-            replacement = Self.downArrow
-        } else if code == 49 {
-            replacement = Self.returnKey
-        } else {
-            return false
-        }
+        if upCodes.contains(code) { return Self.upArrow }
+        if downCodes.contains(code) { return Self.downArrow }
+        return code == 49 ? Self.returnKey : nil
+    }
+
+    static func replay(_ key: CGKeyCode, down: Bool) -> CGEvent? {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)
+        // Bare arrows: with the super key still held, an arrow would mean something else.
+        event?.flags = []
+        event?.setIntegerValueField(.eventSourceUserData, value: replayMark)
+        return event
+    }
+
+    private func handle(_ event: CGEvent) -> Bool {
+        guard let key = replacement(for: event) else { return false }
         for down in [true, false] {
-            guard let synthetic = CGEvent(keyboardEventSource: nil, virtualKey: replacement, keyDown: down) else { continue }
-            // Bare arrows: with the super key still held, an arrow would mean something else.
-            synthetic.flags = []
-            synthetic.post(tap: .cgSessionEventTap)
+            Self.replay(key, down: down)?.post(tap: .cgSessionEventTap)
         }
         return true
     }

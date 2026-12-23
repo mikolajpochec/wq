@@ -17,6 +17,9 @@ enum LaunchFocus {
         /// The shortcut itself opens the app (a custom command, a quick mark), rather than a
         /// launcher in which the user may still pick anything or nothing.
         var isDirect: Bool
+        /// Windows of other launches that opened while this one was waited for. Going to them is
+        /// WindowQueue's doing, not the user's.
+        var launched: Set<CGWindowID> = []
     }
 
     struct State {
@@ -41,12 +44,14 @@ enum LaunchFocus {
 
     static func step(_ state: State, launch: Launch) -> Step {
         if state.isAiming { return .standDown }
-        if let steering = state.steeringTo, steering != state.windowID, steering != launch.steeringTo {
+        if let steering = state.steeringTo, steering != state.windowID, steering != launch.steeringTo,
+           !launch.launched.contains(steering) {
             return .standDown
         }
         if state.frontmostPID == state.windowPID { return .bringUp }
         let movedOn = state.sinceLaunch > settling
             && state.selectedID != nil && state.selectedID != launch.selectedID
+            && !(state.selectedID.map(launch.launched.contains) ?? false)
             && state.selectedPID != state.windowPID
         if movedOn { return .standDown }
         if launch.isDirect, state.isNewProcess { return .bringUp }

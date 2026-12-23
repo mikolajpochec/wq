@@ -51,7 +51,13 @@ final class TilePlaceholders {
             (panel.contentView as? NSHostingView<PlaceholderView>)?.rootView = PlaceholderView(
                 icon: NSRunningApplication(processIdentifier: entry.window.pid)?.icon,
                 appName: entry.window.appName, title: entry.window.title,
-                reason: Self.reason(entry.limits, room: room.size))
+                reason: Self.reason(entry.limits, room: room.size),
+                show: { [weak self] in self?.onReveal?(id) })
+            // Taken to another workspace with its window: put out, it comes up again beside it.
+            if let slot = slots[id], slot.orderedIn, !isTogether(slot.panel, with: id) {
+                slot.panel.orderOut(nil)
+                slots[id]?.orderedIn = false
+            }
             slots[id] = Slot(room: room, panel: panel, orderedIn: slots[id]?.orderedIn ?? false)
         }
         // After the windows have been raised and focused, which follows the tiling.
@@ -83,6 +89,13 @@ final class TilePlaceholders {
             timer?.invalidate()
             timer = nil
         }
+    }
+
+    private func isTogether(_ panel: NSPanel, with id: CGWindowID) -> Bool {
+        let bridge = SpacesBridge.shared
+        let window = Set(bridge.allSpaces(forWindow: id))
+        let own = Set(bridge.allSpaces(forWindow: CGWindowID(panel.windowNumber)))
+        return window.isEmpty || own.isEmpty || !window.isDisjoint(with: own)
     }
 
     private func onScreen(_ id: CGWindowID) -> Bool {
@@ -129,7 +142,7 @@ final class TilePlaceholders {
         panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
-        let host = ClickHostingView(rootView: PlaceholderView(icon: nil, appName: "", title: "", reason: ""))
+        let host = ClickHostingView(rootView: PlaceholderView(icon: nil, appName: "", title: "", reason: "", show: {}))
         host.onClick = { [weak self] in
             Diagnostics.note("placeholder clicked: showing window \(id)")
             self?.onReveal?(id)
@@ -153,6 +166,7 @@ final class TilePlaceholders {
         let appName: String
         let title: String
         let reason: String
+        let show: () -> Void
 
         var body: some View {
             ZStack {
@@ -188,6 +202,10 @@ final class TilePlaceholders {
                 .multilineTextAlignment(.center)
                 .padding(20)
             }
+            // The click itself is the hosting view's; this is for VoiceOver.
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { show() }
         }
     }
 }

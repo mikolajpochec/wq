@@ -76,8 +76,8 @@ Drag an icon along the strip to move its window in the queue.
 <img src="docs/assets/drag.gif" width="600" alt="Dragging an icon to the top of the strip">
 
 **And more:** maximize and fullscreen, multiple monitors, focus follows the mouse, window photos
-and screen recording, a launcher shortcut, and every shortcut remappable. A welcome tour lets you
-try it all on a pretend desktop.
+and screen recording, a launcher shortcut, shortcuts of your own that run any command, and every
+shortcut remappable. A welcome tour lets you try it all on a pretend desktop.
 
 ---
 

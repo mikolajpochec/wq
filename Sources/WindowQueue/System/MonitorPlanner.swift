@@ -59,6 +59,14 @@ enum MonitorPlanner {
         return .index(((from + step) % count + count) % count)
     }
 
+    /// The monitor a shortcut sent only the pointer to, having no window to land on, while that is
+    /// still where the user is. Nothing else selected since, and the pointer still there.
+    static func pointed(_ sent: (display: CGDirectDisplayID, selectedID: CGWindowID?)?, selectedID: CGWindowID?,
+                        pointerOn display: CGDirectDisplayID?) -> CGDirectDisplayID? {
+        guard let sent, sent.selectedID == selectedID, sent.display == display else { return nil }
+        return sent.display
+    }
+
     // MARK: - Where a window lands
 
     /// The frame `WindowTiler.fill` gives a window: the area less the outer gap all round.
@@ -75,6 +83,16 @@ enum MonitorPlanner {
         let filled = area.insetBy(dx: gaps.outer, dy: gaps.outer)
         return abs(frame.minX - filled.minX) <= 12 && abs(frame.minY - filled.minY) <= 12
             && abs(frame.width - filled.width) <= 24 && abs(frame.height - filled.height) <= 24
+    }
+
+    /// Whether a window is as filling the screen left it, so that the shortcut undoes it. One that
+    /// cannot grow that far (a settings window of fixed size, say) is centred instead of filling.
+    /// - Parameters:
+    ///   - given: the frame the window got when it was filled.
+    ///   - isFullscreen: it is the window fullscreen mode is on for.
+    static func isFilled(_ frame: NSRect, area: NSRect, gaps: WindowTiler.Gaps, given: NSRect?,
+                         isFullscreen: Bool) -> Bool {
+        isFullscreen || fills(frame, area, gaps: gaps) || given.map { WindowTiler.matches(frame, $0) } == true
     }
 
     /// A frame at the same place relative to another area, scaled to it and kept inside it.
@@ -175,6 +193,12 @@ enum MonitorPlanner {
 
     // MARK: - Focusing a monitor
 
+    /// Of the windows on a monitor's screen, those that stay once the desktop on its way there is in.
+    static func staying(_ windows: [ManagedWindow], headingTo space: UInt64?, onShow: Set<CGWindowID>) -> [ManagedWindow] {
+        guard let space else { return windows.filter { onShow.contains($0.id) } }
+        return windows.filter { $0.spaceID == space }
+    }
+
     /// The window landed on when going to a monitor: the one on top there (`frontToBack` is the
     /// window server's on-screen order), else the first of the queue's there; nil leaves only the
     /// pointer to move.
@@ -194,6 +218,15 @@ enum MonitorPlanner {
     /// The point the pointer is warped to for a screen: its middle, in WindowServer coordinates.
     static func warpPoint(for screen: NSRect, primaryHeight: CGFloat) -> CGPoint {
         CGPoint(x: screen.midX, y: primaryHeight - screen.midY)
+    }
+
+    /// Whether the pointer has to go along with a window moved to another workspace. Only when the
+    /// workspace is on another monitor: the user is then working there. On the same one the pointer
+    /// is fine where it is.
+    static func pointerGoesAlong(from pointer: NSPoint, toScreen screen: NSRect?) -> Bool {
+        guard let screen else { return false }
+        // The pointer against the top edge reads as being on the edge, which `contains` leaves out.
+        return !NSMouseInRect(pointer, screen, false) && !screen.contains(pointer)
     }
 
     // MARK: - The strip's room

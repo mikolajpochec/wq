@@ -139,7 +139,8 @@ final class AimHighlightOverlay {
 
         override func draw(_ dirtyRect: NSRect) {
             let inset = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
-            let path = NSBezierPath(roundedRect: inset, xRadius: 10, yRadius: 10)
+            let path = NSBezierPath(roundedRect: inset, xRadius: WindowBorderController.windowCorner,
+                                    yRadius: WindowBorderController.windowCorner)
             // An outline only: a tint over the window would hide the very thing being pointed at.
             let colour = style == .focus ? (tint ?? style.colour) : style.colour
             colour.withAlphaComponent(style.opacity).setStroke()

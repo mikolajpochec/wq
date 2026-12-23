@@ -272,6 +272,12 @@ final class PreferredSizes: ObservableObject {
         defaults.set(try? JSONEncoder().encode(apps), forKey: Self.key)
     }
 
+    /// The window goes by another id now: a tab of it came to the front.
+    func renamed(_ old: CGWindowID, to new: CGWindowID) {
+        // Twice optional: a window can be set to have no size of its own.
+        if let size = windows.removeValue(forKey: old) { windows.updateValue(size, forKey: new) }
+    }
+
     /// Forgets windows that have closed.
     func prune(keeping live: Set<CGWindowID>) {
         let dead = windows.keys.filter { !live.contains($0) }

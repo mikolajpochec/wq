@@ -302,7 +302,8 @@ Edge case to preserve: if the selected window is a member of a group that is not
 #### 5.4 `clampSelection()` (called at the end of `reconcile`)
 1. If `selectedID` points to a window present in `windows` → nothing.
 2. If `emptySlot` exists → `selectedID = none` (on an empty workspace nothing is to be selected).
-3. Otherwise `selectedID` = the first window of `visibleWindows` (or none). Without announcement and without changing `openGroupID`.
+3. On a fullscreen space left without its window → `selectedID = none`, until the user has landed on a desktop.
+4. Otherwise `selectedID` = the first window of `visibleWindows` (or none). Without announcement; `openGroupID` follows the new selection as with `select`.
 
 #### 5.5 `neighbour(after id)` — successor after closing (window not on the current workspace)
 In `visibleWindows`: if the window is not there or the slice has ≤ 1 window → none. Otherwise the next window, and if `id` is the last — the previous one.
@@ -312,6 +313,7 @@ In `visibleWindows`: if the window is not there or the slice has ≤ 1 window �
 2. Candidates: `visibleWindows` (note: in the current scope) with `id ≠ id`, `spaceID == space`, not minimized, not in `excluding`.
 3. A candidate's distance = `|position in order − origin|`; a candidate absent from `order` has distance +∞.
 4. Result: the candidate with the smallest distance; on a tie, **the first in the current queue order** (i.e. usually the preceding neighbor). Covered windows are not excluded.
+Monitors that share one workspace: windows on the same monitor as `id` come first, the others only when it has none.
 
 Example: `[1(10), 2(20), 3(20), 4(20)]`, current 20, selected 3 is closed → 2 and 4 have distance 1, 2 wins.
 
@@ -334,28 +336,46 @@ Input: the complete, current list of windows from the system layer (unique ids),
    - the remaining fields (`isMinimized`, `appName`, `bundleID`, `pid`) from `u`;
    - append `u` to `next`.
    The order of existing windows is preserved exactly.
+   A window that vanished leaves a note (`absences`, the latest 200) of the whole order it was in and of its
+   group. Window ids are not used again in a session, so the same id is the same window. A native tab
+   is swapped first: a vanished window is replaced in place, in its group, layout, selection and aim,
+   by a new window of the same process, workspace and frame, also by one that joined the queue at
+   most 4 s ago (one look can find both tabs), as long as the window server still has the old one. A closed
+   window is gone there, and windows found at the start are not new. The newer tab then leaves whatever it had joined. A look can
+   also find neither tab. A new window that turns up within 1 s of the absence, and matches it the same way, takes
+   over the note, and the selection too unless something was picked meanwhile. It does not count as newly opened.
 4. `fresh` = entries from `discovered` whose id is not in `next`, in `discovered` order.
-5. **Filling the empty slot**: if `emptySlot` exists and `fresh` contains a window for which `(spaceID ?? currentSpaceID) == emptySlot.spaceID` (we take the **first** such one):
+5. **Filling the empty slot**: if `emptySlot` exists and `fresh` contains a window for which `(spaceID ?? currentSpaceID) == emptySlot.spaceID` (we take the one last in use there, else the **first** such one):
    - remove it from `fresh`;
-   - insert it into `next` at the position of the window `emptySlot.beforeID` (if that window is in `next`), otherwise at the end;
-   - `emptySlot = none`; `selectedID = that window` (direct assignment: without announcement, without changing `openGroupID`);
+   - insert it into `next` at its old place if it is a returning window (below), else at the position of the window `emptySlot.beforeID` (if that window is in `next`), otherwise at the end;
+   - `emptySlot = none`; `selectedID = that window` (direct assignment: without announcement; `openGroupID` follows the selection);
    - `slotFilledID = that window`; after 0.8 s clear `slotFilledID`, but only if it still points to the same window.
+   Then **returning windows** (an app shown again after ⌘H, a window back from macOS fullscreen) go after
+   the nearest window that was before them, else before the nearest one that was after, and after step 9
+   back into their group, unless the user has grouped its windows anew or broken it up since. A window that
+   turns up on another ordinary workspace counts as new. A tiled layout is not restored. The place is worked out from the whole order as it was, windows then away themselves included. A group that had to
+   be made again keeps its number, colour and lock (unless the lock was lifted meanwhile), and is open again if it was and the selection is in it.
+   With auto-sort on, a window back from macOS fullscreen goes by the order from before it went in, also when it
+   was never missing, unless the user has reordered the queue meanwhile.
 6. **Inserting the remaining new ones**: if `fresh` is non-empty — insert them (as a block, in `fresh` order) directly after the `selectedID` window in `next`; if the selected one is not in `next` (no selection or it just vanished) → at the end. (If step 5 took effect, "the selected one" is already the window from step 5, so the rest of the new ones go right after it.)
 7. If `next` is equal to `windows` (entry equality per §1, element by element) → **end, nothing more happens** (no cleanups, sorting or selection correction).
 8. `windows = next`.
-9. **Group cleanup** (if there are any): remove from each group the ids absent from the queue; remove groups with < 2 windows; if `openGroupID` points to a group that no longer exists → `openGroupID = none`. (Note: `aimInsideGroupID` is not cleared here — the model treats a reference to a nonexistent group as its absence.)
+9. **Group cleanup** (if there are any): remove from each group the ids absent from the queue; remove groups with < 2 windows; if `openGroupID` points to a group that no longer exists → `openGroupID = none`. `aimInsideGroupID` is cleared the same way.
 10. **Tiled group cleanup**: analogously — remove absent ids; groups < 2 disappear.
 11. **Vanishing of the window in focus**: if `maximizedID` points to a window that no longer exists → `maximizedID = none`, `placeBeforeMaximize = none` (covering ends; nothing is reordered).
-12. `keepAimOnQueue(previousOrder)` (§12.9).
+12. (The aim is seated once everything else is done, §12.10.)
 13. If `autoSortByWorkspace` → `sortByWorkspace()`.
 14. If `vanishedSelection` exists → `followVanishedSelection` (below).
 15. `updateEmptySlot()` (without clearing the selection).
-16. `clampSelection()`.
+16. `clampSelection()`: with nothing visible selected on a fullscreen space whose window has gone, nothing,
+    and the choice is made on the desktop the user lands on (`updateEmptySlot`). Otherwise the last used window of the current workspace,
+    else its first, else the first visible one. A group left open with neither the selection nor the aim
+    inside it closes.
 
 `followVanishedSelection(vanished, previousOrder)`:
 - Takes effect only when `vanished.spaceID` is known and equal to `currentSpaceID` (the selected window was closed on the workspace the user is looking at).
-- `nearest = nearestWindow(on: that workspace, to: vanished.id, in: previousOrder)`; if there is one → `selectedID = nearest` (without announcement, without changing `openGroupID`); if there is none → `showEmptySlot(for: that workspace)`.
-- **Never moves the selection to a window from another workspace.** When a selected window from another workspace (or without a workspace) vanished, this step does nothing, and `clampSelection` will pick the first visible window.
+- `nearest = nearestWindow(on: that workspace, to: vanished.id, in: previousOrder)`; if there is one → `selectedID = nearest` (without announcement; `openGroupID` follows the selection); if there is none → `showEmptySlot(for: that workspace)`.
+- **Never moves the selection to a window from another workspace.** When a selected window from another workspace (or without a workspace) vanished, this step does nothing, and `clampSelection` decides.
 
 Examples:
 - `[1(10), 2(10), 3(20)]`, selected 1, `5(10)` appears → `[1,5,2,3]`.
@@ -417,11 +437,11 @@ Meaning: the user is on an ordinary workspace on which there is no (non-minimize
 `showEmptySlot(space)`: `selectedID = none`; `emptySlot = {space, slotAnchor(space)}`. (Public — also called by the application.)
 
 `updateEmptySlot(clearingSelection = false)`:
-1. If `currentSpaceID` is empty, or does not belong to `spaceOrder` (fullscreen/unknown space), or the queue is empty → **nothing** (an existing slot stays as it was).
+1. If `currentSpaceID` or the queue is empty → **nothing**. If the space does not belong to `spaceOrder` (macOS fullscreen) → `emptySlot = none`, and with nothing selected the window on that space is selected.
 2. `occupied` = whether the **whole** queue contains a window with `spaceID == current` and `!isMinimized` (a minimized window does not occupy a workspace).
 3. If `occupied`:
    - if there is no slot → nothing;
-   - otherwise `emptySlot = none`; if `selectedID` is empty → `selectedID` = the first window of `visibleWindows` lying on the current workspace and not minimized (direct assignment, without announcement).
+   - otherwise `emptySlot = none`; if `selectedID` is empty → `selectedID` = the window last selected on that workspace, if it is still there, otherwise the first window of `visibleWindows` lying on it and not minimized (direct assignment, without announcement).
 4. If not `occupied` and (there is no slot, or it is for another workspace, or its `beforeID ≠ slotAnchor(current)`):
    - `keep` = `clearingSelection ? none : selectedID`;
    - `showEmptySlot(current)`;
@@ -439,7 +459,7 @@ Placement on the strip — `slotPlacement`:
 `slotFilledID`: set in `reconcile` (step 5) to the window that took the slot; the UI animates that window's row from the marker's place (shared "empty-slot" geometry); reset after 0.8 s, provided it still points to the same window.
 
 Examples:
-- `[1(10), 2(10), 3(30)]`, selected 2, switching to 20 → `emptySlot = {20, before: 3}`, `selectedID = none`. Returning to 10 → the slot disappears, `selectedID = 1` (the first window of workspace 10 in queue order; not "the previously selected 2" — that may be restored later by a focus event from the system).
+- `[1(10), 2(10), 3(30)]`, selected 2, switching to 20 → `emptySlot = {20, before: 3}`, `selectedID = none`. Returning to 10 → the slot disappears, `selectedID = 2` (the one last in use there; 1 if 2 has closed meanwhile).
 - `[1(10), 2(20, minimized)]`, switching to 20 → slot for 20 (the minimized one does not count).
 - `[1(10), 2(30)]`, `scope = currentSpace`, switching to 20 → `visibleWindows` empty, `slotPlacement = end`, `cycle` returns none.
 
@@ -455,13 +475,14 @@ All operations work on the **visible slice**; windows hidden by the scope stay a
 1. If the selected one is the window in focus (`selectedID == maximizedID`) and `maximizedGroupIDs` is non-empty → `moveGroup(maximizedGroupIDs, delta)` and end (the window in focus and the windows it covers move as one block).
 2. `position` = position of the selected one in the slice; none → nothing.
 3. `target = position + delta`; outside the range `0…n-1` → nothing (no wrap-around, no clamping).
-4. `noteManualReorder()`; **swap** the windows at positions `position` and `target` (this is a swap, not a shift — for |delta| > 1 the windows in between stay in place).
+4. `noteManualReorder()`; **swap** the windows at positions `position` and `target` (this is a swap, not a shift, for |delta| > 1 the windows in between stay in place). When the neighbour belongs to a group or a fullscreen stack the selected one is not in, it moves past all of it instead.
 Example: `[1,2,3]`, selected 3, `move(by: -2)` → `[3,2,1]`.
 
 #### 9.2 `moveGroup(ids, delta)` — a block by one (or more) slot
 1. `visible` = the slice; `group` = windows from `ids` present in `visible`, in slice order. Empty → nothing.
 2. `first` = position of the first of them in `visible`.
-3. `destination = clamp(first + delta, 0, n − |group|)`.
+3. `destination` = `first` stepped by `delta` through `visible` without the group, stopping at the ends. A
+   closed group, or a fullscreen window with what it covers, is one step, unless the moved windows belong to it.
 4. If `destination == first` → nothing (no `noteManualReorder`; non-adjacent windows are not even gathered together).
 5. `noteManualReorder()`; `order` = `visible` without the group's windows; insert `group` (contiguously, keeping their mutual order) at index `destination` in `order`; write `order` back into the visible slots.
 Examples (`[1,2,3,4]`, block `{2,3}`): `+1` → `[1,4,2,3]`; then `+5` → no change; then `−1` → `[1,2,3,4]`.
@@ -503,6 +524,10 @@ When the user fills the screen with a window using the "toggle maximize" shortcu
 No `noteManualReorder`, no sorting.
 
 #### 10.2 `isCovered(window)`
+While the window in focus is minimized it covers nothing. Otherwise:
+Monitors that share one workspace ("Displays have separate Spaces" off): only windows on the same monitor as the
+fullscreen one are covered.
+
 True when: `maximizedID` is set, the window ≠ the window in focus, the window in focus exists in the queue, `window.spaceID` is known and equal to the `spaceID` of the window in focus. (A window in focus without a workspace covers nothing.)
 
 Effects of covering: covered windows are skipped when cycling (§5.2), are not aimable (§12), cannot be picked with Shift‑click; they move together with the window in focus (§9.5); the strip draws them as collapsed/greyed out.
@@ -544,7 +569,7 @@ A group is a set of windows shown on the strip under a single entry (a single ti
 
 Example: `[1,2,3]`, `makeGroup([1,2])` (number 1), `select(1)` → `openGroupID = 1`; `makeGroup([2,3])` → group 1 loses 2, has 1 window and disappears, `openGroupID = none`; the new group `{2,3}` gets number **1**, but is not open.
 
-`ungroup(containing id)`: if the window is in a group — remove that group; if it was open → `openGroupID = none`. The windows stay in the queue in their places. (`aimInsideGroupID` is not reset here.)
+`ungroup(containing id)`: if the window is in a group, remove that group; if it was open → `openGroupID = none`. The windows stay in the queue in their places. `aimInsideGroupID` pointing at it is reset as well.
 
 Opening/closing: `openGroupID` is set by `select` (selecting a member opens its group, selecting anything else closes it) and by `enterAimedGroup`; it is closed by `leaveAimedGroup` (when the selection is not in that group), `ungroup`, `makeGroup`/`reconcile` when the group ceases to exist. `endAiming` does **not** close the group.
 
@@ -599,8 +624,10 @@ Function `run(over candidates)`:
 
 Example: `[1,2,3,4]`, selected 2, `beginAiming`, `extendAim(+1)` → aimed `[2,3]`; `moveAimedGroup(+1)` → queue `[1,4,2,3]`, aimed still `[2,3]`; `moveAimedGroup(+5)` → no change; `moveAimedGroup(−1)` → `[1,2,3,4]`; `extendAim(−3)` → aim on 1, anchor 2 → `[1,2]`.
 
+**An aim always covers something on show.** When the aimed window goes out of view (another workspace with the queue kept to one, a window moved away), the aim goes to another of the windows aimed at, or with none left to the first one it can stand on, and the mode ends when there is none (§12.10).
+
 #### 12.6 `moveAimedGroup(by delta)`
-= `moveGroup(aimedIDs in aimedWindows order, delta)` (§9.2) — moves the whole aimed set by a slot, gathers it into a contiguous block and leaves it aimed (this is a manual change → turns off auto‑sort).
+= `moveGroup(aimedIDs in aimedWindows order, delta)` (§9.2), with the windows it covers when the fullscreen window is among them. It moves the whole aimed set by a slot, gathers it into a contiguous block and leaves it aimed (this is a manual change → turns off auto‑sort).
 
 #### 12.7 `toggleAim(id)` — Shift‑click
 1. Required: the mode is active, the window is in `visibleWindows` and is not covered — otherwise nothing.
@@ -616,7 +643,7 @@ Example: `[1,2,3,4]`, aim on 1: `toggleAim(3)` → `[1,3]`; `extendAim(+1)` → 
 
 Edge cases (preserve literally):
 - Outside a group, unaiming a single member of a group aimed as a whole does not work permanently — group expansion (§12.2) brings it back, because the remaining members stay in the set.
-- Aim inside a group + Shift‑click on a window outside the group: the window goes into the pinned ones and becomes the aim, but because the range is computed only over the group's members, and the aim is not among them, `aimedWindows` becomes empty (the window outside the group is never aimed). Confirming in this state will nevertheless focus the window under the aim.
+- Aim inside a group + Shift‑click on a window outside the group: nothing happens, since the window is not on the strip the aim is on.
 
 #### 12.8 `aimAll()` — "everything in reach" (key A) and back
 1. Mode inactive → `false`. `reachable` = ids of the aimable windows; empty → `false`.
@@ -644,17 +671,18 @@ Examples (group `{1,3}` in `[1,2,3,4]`; the strip shows `[group(1,3)] [2] [4]`):
 - selected 1, `beginAiming` → immediately in group 1, aimed `{1}`; `extendAim(+1)` → aim 3, aimed `{1,3}` (window 2 is not included); `moveAim(+1)` → wraps to 1.
 - Group `{2,3}` in `[1,2,3,4]`: from 1 `moveAim(+1)` → the group, entering → aim 2; from 4 `moveAim(−1)` → the group, entering → aim 3.
 
-#### 12.10 `keepAimOnQueue(previousOrder)` — windows vanishing during aiming
-Called in `reconcile` (step 12):
-1. An anchor whose window no longer exists → none.
-2. `aimPinnedIDs` ∩ present windows.
-3. If the window under the aim no longer exists, but was in `previousOrder`: new aim = the window from `previousOrder` present in the current `visibleWindows`, nearest to the old aim's position in `previousOrder` (tie → the earlier one); when there is none → the first window of the slice (or none — the mode then turns off). If the new aim equals the anchor → anchor = none.
-(Uses `visibleWindows`, not the aimable ones — the aim may land on a covered window or a non-first member of a group.)
+#### 12.10 `seatAim()`: the queue or the view changing during aiming
+The set the user aimed at (`chosenAim`) is noted at every step of theirs. After every change made by something else (windows closing, opening or changing workspace, sorting, icons dragged on a strip, fullscreen started or ended, workspaces reordered, another workspace or scope in view, groups made or broken up) the aim is put back on it. A native tab that took another's place counts as that one.
+1. "Left" = the entries of the strip the aim walks (a group is one entry, seen from the strip) that hold a window of the set.
+2. When the aim still covers exactly those, it stays as it is (on a group whose first window has changed, on the new first one). Picked windows out of view are forgotten.
+3. Otherwise it is put on exactly those. An aim that has lost its place goes to the nearest one left (by the queue before the change, if its window is gone). Entries side by side with the aim at one end are a run again, others are pinned. A window nobody aimed at never joins, whether it is a neighbour or one that opened inside the run. A window that opens in a group aimed at whole belongs to that group.
+4. When nothing is left, the aim goes to the nearest window it can stand on (if its window is gone; tie → the earlier one) or to the first one in view (if it is only out of view). With none on show the mode ends.
+(Inside a group the aim stays in that group.)
 
 #### 12.11 `endAiming()` and confirmation
 `endAiming()` resets `aimingID`, the anchor, the pinned ones and `aimInsideGroupID`. It does not touch `selectedID` or `openGroupID`.
 
-Confirmation (Return/Space, when not entering a group or opening the layouts menu): the application takes `aimedWindow` (**the single window under the aim**, not the whole range), calls `endAiming()`, `select(that window, announce: false)` and gives it focus. Cancellation (Esc, a click outside the panels): `endAiming()` without selecting. An ordinary click on a window on the strip: cancels aiming, selects the clicked window and focuses it. Multi-window actions (maximize, minimize, close, to start/end, move to workspace, group, snapshot) use `aimedWindows`; with a single aimed window the application first ends aiming and selects that window, then performs the ordinary action. The tiling layouts menu is available when `|aimedWindows| ≥ 2` and the aim does not stand on a group as a whole.
+Confirmation (Return/Space, when not entering a group or opening the layouts menu): the application takes `aimedWindow` (**the single window under the aim**, not the whole range), calls `endAiming()`, `select(that window, announce: false)` and gives it focus. Cancellation (Esc, a click outside the panels): `endAiming()` without selecting. An ordinary click on a window on the strip: cancels aiming, selects the clicked window and focuses it. Multi-window actions (maximize, minimize, close, to start/end, move to workspace, group, snapshot) use `aimedWindows`; with a single aimed window the application first ends aiming and selects that window, then performs the ordinary action. Closing and minimizing do not select it, since the keyboard stays with the window in use. The tiling layouts menu is available when `|aimedWindows| ≥ 2` and the aim does not stand on a group as a whole.
 
 ---
 
@@ -694,14 +722,14 @@ Application context: after every change of `windows` the application compares ea
 - Storage: user preferences (UserDefaults; on GNOME e.g. GSettings or a file in `~/.config`), key **`queueOrder.v1`**, value: a list of strings = the `orderKey` of the successive windows of the whole queue (regardless of scope).
 - **Saving**: after observation starts, every change of `windows` is taken into account, but:
   - empty lists are ignored (an empty queue is a transient state — startup, closing the last window — and must not overwrite a good save);
-  - 2 s debounce: saving happens only after 2 s without further changes, with the latest value.
+  - Saving happens 10 s after the first change that is not saved yet, with the latest value, and does not wait for the changes to stop. A change still waiting is saved on quitting (signals included) and when the Mac is about to log out or shut down; after that nothing is saved for 60 s, while the other apps quit.
 - **Restoring**: exactly once per launch, when the queue first becomes non-empty (on the next turn of the event loop, so that the list is already in the model). If a save exists and is non-empty → `applyOrder(keys)`. Only after that does saving begin. Windows discovered later are no longer matched.
 - `applyOrder(keys)` — greedy and lenient matching:
-  1. `remaining` = the current queue, `ordered` = [].
-  2. For each key in turn: move the first window in `remaining` with that `orderKey` to the end of `ordered`; none → skip the key.
+  1. `remaining` = the current queue; every key is a slot, empty at first.
+  2. For each key in turn: move the first window in `remaining` with that `orderKey` to its slot. Then, for each slot still empty, in turn: the first window in `remaining` of the same application (the part of the key before `\u{1}`). `ordered` = the filled slots.
   3. Append `remaining` (in its existing order) at the end.
   4. If the id order did not change → nothing. Otherwise `windows = ordered`; if `autoSortByWorkspace` → `sortByWorkspace()` (i.e. with auto‑sort the save decides only the order within workspaces).
-  Duplicates (two windows with the same `orderKey`) are handled naturally: each key entry takes the next matching window. A window with a changed title simply does not match. This is not a "manual change" (it does not turn off auto‑sort).
+  Duplicates (two windows with the same `orderKey`) are handled naturally: each key entry takes the next matching window. A window with a changed title, or one that cannot be read (another workspace, no Screen Recording access), takes a place of its application in the second pass. This is not a "manual change" (it does not turn off auto‑sort).
   Example: `[1,2,3]` (titles `w1,w2,w3`, app `App1`), keys `["App1\u{1}w3", "App1\u{1}w1"]` → `[3,1,2]`.
 - Not saved: the selection, groups, tiled groups, focus, the slot.
 
@@ -713,7 +741,7 @@ The finder (independent of scope) builds for each window the text `appName + " "
 
 `score(query, candidate)`:
 1. `terms` = `query` split on spaces, **without empty pieces** (multiple spaces = one). No words → result `0` (everything matches).
-2. `haystack` = `candidate` converted to lowercase, as an array of characters (graphemes). Each word also in lowercase. No stripping of diacritics (`ł` ≠ `l`).
+2. `haystack` = `candidate` converted to lowercase without diacritics (`ł`, `ø` and `đ` count as `l`, `o` and `d`), as an array of characters (graphemes). Each word likewise.
 3. Each word must match on its own: if any returns none → the whole result is none. Otherwise `total` = the sum of the words' results.
 4. Result = `total − (length of haystack div 20)` (integer division; a penalty for long titles, so that on a tie the shorter one wins).
 
@@ -958,10 +986,12 @@ from the top (vertical) or from the left (horizontal), and
 `contentStart = leading + free · fraction − shift`,
 `leading = (alignment == start ? 0 : stripMargin)`,
 `trailing = (alignment == end ? 0 : stripMargin)`,
-`free = max(0, windowLength − leading − trailing − totalHeight)`,
+`free = windowLength − leading − trailing − totalHeight` (negative when the strip is longer than the
+window, so that it keeps to the end it is aligned to and overflows the other),
 `shift = (alignment == center ? companionLength / 2 : 0)`.
 `totalHeight` comes from `StripLayout` (section 5). This offset is used by hover and middle-click
-hit-testing, popup anchoring and badge background sampling.
+hit-testing, popup anchoring and badge background sampling. While the strip is drawn enlarged
+(aiming mode), the point is first scaled back about the alignment's end of the strip.
 
 #### 3.6. Always on top, on every workspace
 
@@ -983,14 +1013,13 @@ On macOS this is done in two ways:
    below the menu bar, for bottom — at the bottom of the screen. Checked every 2 s and on monitor
    changes; restored on exit.
 2. **After-the-fact trimming** (`ScreenEdgeGuard`, when also `trimWindowsOutsideReservation`, enabled by
-   default): a standard window that **has changed size** (not just moved) and, after 0.3 s of
-   quiet with the mouse button not pressed, lies at the strip's edge (tolerance 2 pt from the
+   default): a standard window that **has changed size** (not just moved) and, once its frame has
+   been still for 0.3 s with the mouse button not pressed, lies at the strip's edge (tolerance 2 pt from the
    edge of the reference area) and reaches further than the band, is trimmed so that it starts
    `reservedWidth` from the edge (for left: `x = edge + gap`, right edge unchanged). Windows
    in true fullscreen (the whole screen including the menu bar) and windows arranged by WindowQueue
    itself are skipped. Zooming a trimmed window again returns it to the frame from before the first
-   zoom. The frame is checked again after 0.15/0.35/0.7/1.2 s and set once more if the application
-   changed it.
+   zoom. When the window counts as still, and the checks afterwards, are described in the "Edge guard" section.
 
 On GNOME a strut / exclusive zone (`_NET_WM_STRUT_PARTIAL`, or in the Shell
 `Main.layoutManager.addChrome(actor, { affectsStruts: true })`) of width `reservedWidth` on
@@ -1056,7 +1085,8 @@ least one window of the visible slice is covered by it. The set = the covered wi
 fullscreen window itself (it is the "top card" of the tile). While dragging a **single icon** that
 has already moved (≥ 4 pt), the set is empty — the tile expands into rows so that the icon can be
 dropped anywhere between them. Dragging the stack tile itself leaves it collapsed. A mere press
-without movement expands nothing.
+without movement expands nothing. Since the rows move away from under the pointer when the tile expands,
+an icon carried less than half a row from where it was picked up still counts as in its place.
 
 **Hit-testing** (offset `o` measured from the start of the strip's content):
 
@@ -1119,8 +1149,8 @@ An element of size `iconSize × iconSize` with a margin of 4 around it (`rowHeig
 - **Recording indicator**: while screen recording is in progress, instead of the number the badge
   shows a "filled circle in a ring" icon (`record.circle.fill`) in red, size
   `iconSize · 0.6`, semibold, **pulsing** (cyclic dimming/brightening of the opacity), on a
-  rounded square `badgeCorner` filled with red 16%. Tooltip "Recording the
-  screen". The screen background colors have no effect then.
+  rounded square `badgeCorner` filled with red 16%. Tooltip "Recording a
+  window". The screen background colors have no effect then.
 - **Click on the badge** (without a drag of ≥ 4 pt) opens aiming mode "from the mouse" (6.2.2), if
   aiming is not in progress.
 
@@ -1151,6 +1181,10 @@ An element of size `iconSize × iconSize` with a margin of 4 around it (`rowHeig
   that returned nothing is ignored (it does not change "previous" either).
 
 ##### 6.2.2. Aiming from the mouse
+
+The mode opens on the queue of the strip whose badge was clicked. In multi-monitor mode, with each
+monitor having its own queue, that monitor becomes the current one while the mode is open (macOS part,
+1.8). The badge of another monitor's empty strip does nothing.
 
 A click on the badge starts aiming mode "from the pointer": with no delay for a possible double
 tap of the super key — immediately the dimming appears, the name popup of the aimed window on all
@@ -1246,10 +1280,11 @@ A single element replacing the fullscreen window and all the windows it covers.
 - Each card is geometrically linked to its window's row: when collapsing, the icons **fly
   from the rows into the cascade**, when expanding, back to their places (`layoutAnimation` animation).
 - Counter "+N" in the bottom-right corner, offset (+3, +3): N = number of covered windows (without
-  the fullscreen window), rounded font bold `iconSize · 0.34`, white, margin 3 horizontally / 1 vertically,
+  the fullscreen window, and without windows in a group, which are in the group's tile), rounded font bold `iconSize · 0.34`, white, margin 3 horizontally / 1 vertically,
   capsule accent 95%.
 - Margin 4; when the selected window is in this stack — background accent 28% and border accent 1.5 pt
-  (radius `rowCorner`), otherwise transparent. The change is animated easeOut 0.16 s.
+  (radius `rowCorner`), otherwise transparent. When the aim is on a window of the stack, the orange
+  aim colour takes over, with a 2.5 pt border. The change is animated easeOut 0.11 s.
 - Tooltip "N window(s) behind the maximized one" ("window" without "s" for 1).
 
 #### 6.7. Drawing order of the layers of one strip
@@ -1310,7 +1345,8 @@ group).
   strip, for right the right side of the panel window = right side of the strip, for top the top
   side = top side of the strip, for bottom the bottom = bottom.
 - The reference is the strip's **content** rectangle (not its window), on the monitor of the anchor
-  strip (10.6), taking the centering shift into account. When there is no strip, the panel is in the
+  strip (10.6), taking the centering shift into account. Over a macOS fullscreen window, where the strip hides, it
+  hides too, except while aiming. When the strip is switched off, the panel is in the
   center of the main monitor's work area.
 - **Room for the pair**: the main strip gets `companionLength = L(n) · (aiming scale in the group
   ? aimingScale : 1) + 8`, and with `center` alignment it shifts by half of this value toward the
@@ -1449,7 +1485,8 @@ shows the cell that this window will get when dropped at the current place
 The whole strip has **one** drag gesture recognizer with a minimum distance of 0 (pressing the left
 button starts a "gesture"; a click = a gesture without movement). Positions are measured along the strip in its
 unshifted coordinate system (from the start of the content, including the margin of 6). Movement threshold:
-**4 pt** along the strip.
+**4 pt** along the strip. Travel is the pointer's own, measured in the panel. The strip moving under a
+resting pointer, as a centred one does when a window opens, is no travel.
 
 #### 10.1. Click (left)
 
@@ -1512,17 +1549,20 @@ The pointer is always tracked (also when the panel is not the active window), ov
 Disabled during dragging and in aiming mode. Rules, on every pointer move:
 
 - **stack tile** under the pointer (only once, on entering): a pinned popup next to the **first window
-  of the stack in queue order**: title "+N window(s) hidden" — note: here N = the number of **all**
-  windows in the stack, including the fullscreen window (unlike the "+N" counter on the tile) — and subtitle
+  of the stack in queue order**: title "+N window(s) hidden", N being the same as in the counter on the tile, and subtitle
   "‹fullscreen shortcut› restores the maximized window and brings them back", where ‹shortcut› is the current
   shortcut of the action "Fullscreen window (again to restore)" in shortcut notation (e.g. "⌥F");
-- **group tile** (only when the window under the pointer changes): a pinned popup "Group N — K windows"
+- **group tile** (only when the window under the pointer changes): a pinned popup "Group N, K windows"
   / "Click to open it in a strip of its own", next to the row of its first member (when that member
   happens to be visible in the group panel — next to its row in the panel);
 - **window row** (only when the window under the pointer changes): a pinned popup with the window name **right
   away**, without delay (with a thumbnail, 11.1);
 - pointer over nothing (badge, slot, empty part of the window, leaving the window): end of the hold —
-  the popup fades after `min(toastDuration, 0.6)`.
+  the popup fades after `min(toastDuration, 0.6)`;
+- what the popup names goes away under a resting pointer (the window closes, the group is broken up,
+  fullscreen ends, the strip hides): end of the hold as well.
+
+Popups let clicks through to what is under them.
 
 Note on the original's behavior: every pointer move outside the group tile triggers "end of the group
 name hold", which in practice schedules fading of the popup after ≤ 0.6 s even when the pointer moves
@@ -1543,7 +1583,12 @@ the pointer" (unless a drag is in progress).
   one step per offset of one row height, so the selection "keeps up" with the look of the strip.
 - **Line scrolling** (classic notched wheel): every event with a non-zero delta = exactly
   one step; the accumulator is reset.
-- In aiming mode the steps move the aim (like the cycling keys), focusing nothing.
+- The steps go through the queue of the **strip under the pointer**. In multi-monitor mode, with each
+  monitor having its own queue, that monitor becomes the current one (macOS part, 1.8). Coming from
+  another monitor, the first step forward lands on the first window there. Another monitor's empty
+  strip ignores the wheel.
+- In aiming mode the steps move the aim (like the cycling keys), focusing nothing. Over another
+  monitor's strip the aim moves over to it, unless the layout menu has been entered.
 - Outside aiming: each step cycles the selection by that many positions (skipping covered windows,
   with wrap-around) — the selection changes immediately and a **regular** (unpinned) name popup is shown
   next to the icon; the selected window gets **focus** only when scrolling stops for
@@ -1552,14 +1597,16 @@ the pointer" (unless a drag is in progress).
 
 #### 10.6. Middle button
 
-A middle click over a window element closes that window (for a stack/group tile — the first window of that tile
-in queue order). Over the badge/slot/empty space — nothing. The same in the group panel (7.5).
+A middle click over a window element closes that window (for a group tile, its first window in queue
+order; for the stack tile, the fullscreen window, the card on top). Over the badge/slot/empty space, nothing. The same in the group panel (7.5).
 
 #### 10.7. Anchor strip
 
 The "strip under the pointer" is the last strip the pointer moved over (or on which a drag
-was started). Anchor for the popup and the group panel: the strip under the pointer, if visible; otherwise the visible,
-active strip on the active monitor; otherwise any active one; otherwise any visible one.
+was started). Anchor for the popup: the strip under the pointer, if visible; otherwise the visible,
+active strip on the active monitor; otherwise any active one; otherwise any visible one. The group panel
+and the menus beside the strip ignore the pointer and go by the rest of that rule, so passing over another
+monitor's strip does not move them. With "In place of the strip" only the strip on that monitor steps aside.
 
 ### 11. Name popup (toast)
 
@@ -1634,7 +1681,8 @@ one bubble (the others hidden), disappears after `max(toastDuration, 1.2)` s.
 
 - **Strip**: one per monitor according to the mode (3.1); each computes its own workspace area, workspace
   number, badge colors (separate background sampling) and hiding in fullscreen; all
-  show the same queue. Active monitor = the one with the focused window; the others in
+  show the same queue. Active monitor = the one with the focused window, or the one WindowQueue has
+  just gone to while that focus is on its way (macOS part, 1.8); the others in
   `highlightActiveScreen` mode are grey and dimmed (except during aiming). A change of monitor configuration
   recomputes everything; strips of monitors that disappeared are removed.
 - **Space reservation**: on macOS only the main monitor + trimming after the fact on the others; on
@@ -1694,7 +1742,7 @@ application controller (in code `AppDelegate`); the rules described here are its
 Shortcut notation conventions: `⌥` = super (Option by default; on GNOME the equivalent is e.g. Super/Alt —
 see the chapter on GNOME), `⇧` Shift, `⌃` Control, `⌘` Command. The key name in a shortcut is the letter
 according to the current keyboard layout (uppercase), and special keys: `Space`, `↩` Return, `⎋` Escape,
-`⇥` Tab, `⌫` Backspace, `↖` Home, `↘` End, arrows `←→↑↓`, `F1…F12`. The order of modifier
+`⇥` Tab, `⌫` Backspace, `↖` Home, `↘` End, arrows `←→↑↓`, `F1…F20`. The order of modifier
 symbols in a displayed shortcut is always `⌃⌥⇧⌘` + key (e.g. `⌥⇧W`). This is exactly how shortcuts are
 inserted into popup texts (`displayString`).
 
@@ -1748,16 +1796,16 @@ combination or a bare key, see §5.6 — or with a tile). “Several” = what h
 | `moveToStart` | Move window to start of queue | `⌥⇧↖` (Home) | Moves the selected window to the start of the visible slice. Disables auto-sorting. | The aimed window becomes the selection, the mode ends (without focusing), then as outside aiming. | All aimed windows are moved as a block (in their order) to the start; the mode ends. | Several: “Moved N windows to the start of the queue”. |
 | `moveToEnd` | Move window to end of queue | `⌥⇧↘` (End) | To the end of the visible slice. | ditto, to the end. | Block to the end. | Several: “Moved N windows to the end of the queue”. |
 | `sortByWorkspace` | Sort queue by workspace | `⌥⇧W` | Turns auto-sorting back on (saved in Settings) and sorts the queue stably by workspace (§9). | Ends the mode (without confirming), then as outside. | ditto | — |
-| `closeWindow` | Close selected window | `⌥Q` | Closes the selected window (§7.4). | The aimed window becomes the selection, the mode ends, closes it. | The mode ends, closes each aimed window (in queue order). | Several: “Closed N windows”. |
+| `closeWindow` | Close selected window | `⌥Q` | Closes the selected window (§7.4). | The mode ends, closes it. The selection stays, unless it was that window. | The mode ends, closes each aimed window (in queue order). | Several: “Closed N windows”. |
 | `toggleMaximize` | Fullscreen window (again to restore) | `⌥F` | Toggles “fullscreen” of the selected window (§7.2). | Ends the mode **without** selecting the aimed window, then acts on the *selected* window (see the note in §22). | **Nothing happens**, the mode stays open, popup. | Several: “Fullscreen takes one window” / “Aim at a single window, or tile the group with Return”. |
 | `maximizeWindow` | Maximize window | `⌥M` | Fills the screen area (without the strip's space) with the selected window (§7.1). | Aimed → selection, end of mode, maximize. | End of mode, maximizes each in turn. | Several: “Maximized N windows”. |
-| `minimizeWindow` | Minimize window | `⌥H` | Minimizes the selected window (§7.3). | Aimed → selection, end of mode, minimize. | End of mode, minimizes each. | Several: “Minimized N windows”. |
+| `minimizeWindow` | Minimize window | `⌥H` | Minimizes the selected window (§7.3). | End of mode, minimize. The selection stays, unless it was that window. | End of mode, minimizes each. | Several: “Minimized N windows”. |
 | `toggleGroup` | Group or ungroup windows | `⌥G` | Dissolves the group containing the selected window (§17). | 1 window: **the mode stays open**, warning popup. | End of mode, creates a group from the aimed windows, selects the first of them. | See §17. |
 | `search` | Search windows | `⌥Space` | Opens/closes the window finder (§10). | Ends the mode, opens the window finder. **Note:** the Space key while aiming is a navigation key (“confirm”) regardless of modifiers, so `⌥Space` pressed in aiming mode *confirms the aim* rather than opening the window finder. The window finder can be opened from aiming only with a double tap (default) or a shortcut on a different key. | ditto | — |
 | `openLauncher` | Open the launcher | `⌥R` | Opens the launcher: Spotlight/Raycast/Alfred (§11). | Ends the mode (releases the keyboard), then opens the launcher. | ditto | — |
 | `showOverview` | Show Mission Control | `⌥W` | Opens the workspace overview (Mission Control; on GNOME: Activities overview) (§11). | Ends the mode, then opens the overview. | ditto | — |
 | `toggleInvisibleStrip` | Hide or show the strip (invisible mode) | `⌥I` | Toggles invisible strip mode (§12). | Toggles; **aiming mode stays open** (the strip appears/collapses under the aim). | ditto | “Strip hidden”/“Strip shown” (§19). |
-| `toggleRecording` | Start or stop recording the screen | `⌥V` | Start/stop recording of the whole screen (§13). | Start/stop; **the mode stays open** (the same key will stop it). | ditto | “Recording the screen”/“Recording saved”. |
+| `toggleRecording` | Start or stop recording the window | `⌥V` | Start/stop recording of the selected window (§13). | Start/stop; **the mode stays open** (the same key will stop it). | ditto | “Recording <application>”/“Recording saved”. |
 | `screenshotWindow` | Take a picture of the window | `⌥P` | Screenshot of the selected window (§14). | Ends the mode, screenshot of the aimed window. | Ends the mode, one screenshot per aimed window. | “Screenshot saved”/“N screenshots saved” etc. |
 | `space1`…`space9` | Switch to workspace N | `⌥1`…`⌥9` | Switches to workspace N (§8.2). | Ends the mode (without confirming), switches. | ditto | — |
 | `moveToSpace1`…`moveToSpace9` | Move window to workspace N | `⌥⇧1`…`⌥⇧9` | Moves the selected window to workspace N and takes the user there along with it (focus on the moved window) (§8.1). | Moves the aimed window; the mode ends. | Moves all aimed windows. | “<title> / Moved to workspace N” or “<App> stayed where it was / It could not be moved to workspace N”. |
@@ -1873,7 +1921,8 @@ Two ways:
 Procedure `beginAiming(fromPointer)`:
 
 1. `aimingOpenedAt = now`, remember whether by mouse.
-2. If the visible slice of the queue is empty → nothing (the mode does not open; no popup).
+2. If the visible slice of the queue is empty, or the cycle reaches none of it → nothing (the mode does not open,
+   no popup, and the keyboard is not taken).
 3. The model starts aiming: clears the anchor and pinned, direction of the last step = +1; if
    the selected window belongs to a group, aiming starts **inside that group**; the aim lands on the
    selected window if it is reachable, otherwise on the first reachable one (reachable = those
@@ -1907,7 +1956,7 @@ Procedure `beginAiming(fromPointer)`:
   `aimingDimOpacity` (default 0.45; 0 = disabled; slider 0–0.85), below the strip and popups,
   above regular windows; it appears and disappears with a 0.18 s animation.
 - **Window outlines**: around each aimed window lying on the *current* workspace (and having
-  a readable frame > 20×20) an orange outline is drawn (line 3 pt, corner 10 pt,
+  a readable frame > 20×20) an orange outline is drawn (line 3 pt, corner `WindowBorderController.windowCorner`: 24 pt on macOS 26 and later, else 10,
   drawn *inside* the window frame, no fill), above the dimming. The window under the aim —
   full opacity, the other aimed ones — 65 %. Appearance: 0.12 s. Windows from other workspaces are not
   outlined.
@@ -2020,11 +2069,8 @@ Summary table (left strip, default modifiers):
 | Esc | close without changes | ditto | ditto | ditto |
 | super key tap | confirm (or the double-tap action < 0.4 s after opening) | ditto | ditto | ditto |
 
-Known side effect: navigation keys in the mode's tap do not explicitly cancel the tap detector, and
-a swallowed event may not reach the global observer. A quick `⌥]` (Option pressed and
-released in ≤0.4 s) in aiming mode may therefore *also* be read as a super key tap and
-confirm the mode. Recommendation for a reimplementation: every key pressed while super is held should
-invalidate the tap (in line with the “nothing in between” definition).
+Every key press a mode's grab swallows (aiming, the finder, the prompts, menus) invalidates a tap of super under
+way (`KeyboardGrabber.onSwallow`), since nothing else sees it. A quick `⌥]` is no tap.
 
 #### 5.6 Shortcuts in aiming mode; bare keys
 
@@ -2041,6 +2087,8 @@ etc. do not count). Order (first match wins):
    `showOverview`, not `sortByWorkspace`; `⇧W` matches nothing — sorting in the mode requires
    the full `⌥⇧W`).
 4. No match → nothing (the key is swallowed anyway).
+
+A key held down repeats only the navigation keys, never an action or a command.
 
 The found action is executed as in the table in §2 (the “While aiming” column).
 
@@ -2070,14 +2118,15 @@ answer.”
 - **Wheel over the strip**: each step moves the aim by 1 (like `[`/`]`, without Shift/modifiers),
   focusing nothing.
 - **Middle-button click** on an icon: closes the window (§7.4) — the mode stays open.
-- **Click on a window in the group panel**: selects and focuses that window (without moving the cursor), does **not**
-  close aiming mode (code behavior; probably an oversight).
+- **Click on a window in the group panel**: selects and focuses that window (without moving the cursor)
+  and ends the mode without confirming, like a click on the strip.
 - **Click anywhere outside WindowQueue's own panels** (with any button: left, right,
   other) → the mode closes without confirming. Clicks on the strip, group panel, action tiles, layout
   menu, popups do not close the mode (they are delivered to the application, and the observer sees only
   clicks going to other applications). The click still reaches the clicked application.
 - All its own panels are “non-activating”: they never take keyboard focus; a click on them
-  registers on button release (a “zero-distance drag” gesture).
+  registers on button release (a “zero-distance drag” gesture), and only when the button is let go
+  over the same tile or row. Sliding off it first cancels the click.
 
 #### 5.8 Action tiles (mode opened with the mouse)
 
@@ -2121,6 +2170,9 @@ a 10 pt margin. It appears with a 0.14 s animation; its size is recomputed on ev
 Without a strip — in the center of the screen.
 
 #### 5.9 Layout menu (tiling of aimed windows)
+
+Placed beside the aimed icons, towards the middle of the screen. When the action tiles (5.8) are in
+that place, it goes past them.
 
 Shown when ≥2 windows are aimed and the aim does not stand on a group as a whole; updated
 on every aim change; hidden with <2 windows, with a group as a whole, and when the mode closes
@@ -2267,8 +2319,14 @@ Parameters: `tileOuterGap` (default 0) — gap from the edge of the area; `tileI
    continue. If different, but also different from the state at the previous check → the window is still moving,
    check later. If different and stable → set again (and continue the checks). A newer frame
    request for the same window invalidates the checks of the older one.
+   An application that does not answer within 0.25 s is left out at first (`AnswerCheck`), and the
+   whole layout is made again once it answers, within 10 s, if it still exists and none of the windows
+   has been given another frame meanwhile.
+   A window in its place and at most 40 pt smaller than asked (an app keeping to rows of text) counts
+   as matching, except when it has just crossed to another display.
 8. The “last frame assigned by WindowQueue” is remembered for each window (to recognize whether
-   the user moved it afterwards).
+   the user moved it afterwards). Once the window has come to rest smaller for such rounding, that is
+   the frame it took, not the one asked for.
 9. Windows without a handle (e.g. on an unvisited workspace) are skipped; result = the list of those actually
    set.
 
@@ -2299,14 +2357,15 @@ closes (without confirming).
 
 #### 6.5 Moving and finalization
 
+0. Windows in macOS fullscreen are left out, with the popup of step 5 for them. Fewer than two others → “Nothing to tile”, end.
 1. `home` unknown → tile immediately in place (§6.5 step 6).
 2. All windows already on the target **and** the target is visible (on any monitor) → tile immediately.
 3. Otherwise move the windows not on the target to the target (as in §8.1; a window that cannot be moved
    stays) and move them in the queue into the target's block.
-4. Go to the target: if the last window (after moving) is on the target or the target is visible →
-   focus it (without moving the cursor; this also takes you to its workspace); otherwise switch
+4. Go to the target: focus the last of the windows that is on the target (after moving), without moving the
+   cursor; this also takes you to its workspace. With none there and the target not visible, switch
    workspace (carrier, falling back to the system shortcut ⌃N).
-5. After **0.9 s**: if the target is now visible, each window still not on the target tries to be “pulled”
+5. As soon as the target is visible and all the windows are on it and can be reached (looked at every 0.05 s), or after **0.9 s** at the latest: if the target is now visible, each window still not on the target tries to be “pulled”
    onto the current workspace (on macOS: an application-activation trick; on GNOME: a plain window
    move). Then “gathered” = windows on the target **or** with an unreadable workspace; move them in the queue
    into the target's block.
@@ -2322,6 +2381,7 @@ closes (without confirming).
 
 #### 6.6 Tiled group lifecycle
 
+A window in the pseudo-fullscreen mode leaves the mode first, going back to its place in the queue.
 **Creation** (`noteTiled`):
 - for 2 s from now, frame changes are considered our own (global marker `tilingSettledAt`,
   shared by all groups);
@@ -2348,7 +2408,8 @@ tiling, `tilingSettledAt`), for a window in a tiled group. Each window has a *ce
 layout, exact, with exact gaps; initially the tiler's room) and a *resting frame* (where it really is).
 - same frame as resting (sizes within 1 pt under the mouse, 4 pt otherwise; a same-size shift of up
   to 32 pt under the mouse is not yet a move) → nothing;
-- resized with the left mouse button held (or released < 0.5 s ago: late reports) → a drag, lasting
+- resized with the left mouse button held (or released < 0.5 s ago after a press within 8 pt of the
+  window's edge, or less than 3 s after a drag in this layout: late reports) → a drag, lasting
   until the button goes up (a pause does not end it). Each step moves the dragged window's cell by
   as much as its edges moved; the cells of members facing a moved edge across the gap, or lined up
   with it on the same divider, follow (`TiledResize.follow`, floor 120 pt), and each follower is put
@@ -2356,11 +2417,26 @@ layout, exact, with exact gaps; initially the tiler's room) and a *resting frame
   one that comes out smaller (a terminal's text grid) keeps the moved edge. 0.6 s after the release
   (or at once when the next drag in the group begins) a follower that would not fit holds the
   divider back (`TiledResize.clamp`), and the resting frames are read;
+- a follower whose app does not answer is asked once and then left out until it does (120 s at most);
+  its window then goes straight to its latest cell. The layout is not made again for it, which would
+  undo the proportions just set by hand.
+- **size limits**: a window that lands bigger than asked, or more than 40 pt smaller (less is an app
+  keeping to rows of text), is probed for its smallest and largest size, at most once a minute. A size
+  refused after that is only a guess, good for 60 s (10 min for a window that cannot be probed), and
+  dropped when the displays change. Landing at the size of the screen says nothing about the window.
+  With less room than the smallest sizes add up to, every window keeps 60% of its share, 80 pt at most,
+  and only what the others need beyond that shrinks, all alike; those windows then overlap.
 - resized without the mouse → the app's own doing: only the resting frame changes;
 - moved (same size elsewhere, or a held edge slipping more than 32 pt) → the group ceases to exist;
   the windows stay exactly where they are.
 A drag made entirely within the 2 s after tiling is found when the resting frames are read (button
-released since the tiling, a window's size differs from its cell) and settled like any other.
+released since the tiling, a window's size differs from its cell) and settled like any other. With the button
+still down then, the same happens once it is released. A window
+moved in that time ends the group, as later. The gap is the one the layout was made with, also after the
+setting has changed.
+**macOS fullscreen is a visit**: changes of a window in a macOS fullscreen space, or with its shape, are
+ignored, also right after tiling. Its frame is looked at again 1.5 s after its last change outside it, and only a window
+that is then elsewhere than it was ends the group. A new order of the layout is not laid out until then either.
 Note: `maximizeWindow` on a window from a group releases the group explicitly.
 
 **Fullscreen does not release the group**: toggling fullscreen sets a 2 s protection period, and returning
@@ -2376,11 +2452,25 @@ later — `refitPlacedWindows`): in the new area
 1. each tiled group (≥ 2 windows, without a window in fullscreen) is re-tiled and saved;
 2. a window in fullscreen mode is filled anew;
 3. every other window that was maximized (has a remembered pre-maximize frame), does not
-   belong to a tiled group and still stands exactly (±2 pt) where WindowQueue last
+   is not minimized, does not belong to a tiled group and still stands exactly (±2 pt) where WindowQueue last
    placed it → filled anew. Windows moved by the user stay.
 (Changing the strip's visibility in Settings alone does not trigger a refit.)
 
 **Raising the whole layout**: see §15.
+
+**Another workspace.** When windows of a layout turn up on another workspace (`TiledDeparture`): all of
+them on the same one → the layout moves along and is made again there; only some → those leave it, the
+rest close up, and a single one left fills the screen. Nothing is decided while windows are being
+carried over one at a time, only once the last has arrived, nor while one of the layout is in macOS
+fullscreen. A layout due to be made again meanwhile is made once that window is back. A minimized single
+one left is not filled, which would bring it out of the Dock.
+
+**Displays.** When a display is connected, removed or changes size, moves are ignored for 3.5 s and every
+tiled group is marked as outdated. 2 s later the fullscreen window, if any and not minimized, is filled
+again on the screen it is now on (it stays in fullscreen and keeps the frame to go back to), and those
+groups on a desktop in view, with no window in fullscreen,
+are laid out again in the area their windows are now in. The others follow when their desktop comes into
+view or the fullscreen window leaves. A layout made again by other means, or moved by hand, is no longer outdated.
 
 #### 6.7 Cell preview while dragging
 
@@ -2408,9 +2498,10 @@ This is **not** the system full screen — the window fills the screen area minu
 (with the `outer` gap).
 
 1. Take the selected window (none → nothing). Set the tiled-group guard time to 2 s.
-2. **Restore**: if the window has a remembered pre-maximize frame **and** its current frame
-   "fills" the area — |Δx| ≤ 12, |Δy| ≤ 12, |Δwidth| ≤ 24, |Δheight| ≤ 24 (tolerance for application
-   rounding) → clear the remembered frame, restore the window to it, end focus mode (the queue
+2. **Restore**: if the window has a remembered pre-maximize frame **and** it is still as it was filled: it is
+   the window fullscreen mode is on for, its frame fills the area (within the tolerance, for the app's
+   rounding), or its frame is the one it got when it was filled (a window that cannot grow so far is
+   centred instead) → clear the remembered frame, restore the window to it, end focus mode if it is on for this window (the queue
    returns to its former order).
 3. **Enter**: otherwise remember the current frame (overwriting the old one), fill the area and,
    if `focusMaximizedWindow` is enabled (default yes), start **focus mode** on the window:
@@ -2424,8 +2515,8 @@ Restoring works regardless of whether the window is the "focus window" — only 
 frame and the match to the area decide. A window that was moved after going fullscreen (no longer fills the
 area) enters fullscreen again on `⌥F` (with a newly remembered frame).
 
-Focus mode is also exited by clicking a covered window on the strip (focus mode ends, the window
-does not change) and when the fullscreen window disappears.
+Focus mode is also exited by clicking a covered window on the strip, choosing one in the finder or
+jumping to one with its bound key (focus mode ends, the window does not change) and when the fullscreen window disappears.
 
 Hold popup of the stack tile (the pointer rests on it): **"+N window(s) hidden"** (singular
 "window" for N=1) / **"<toggleMaximize shortcut> restores the maximized window and brings them
@@ -2448,16 +2539,50 @@ for several windows), no change of selection by the controller.
    on the last attempt, if the window's application is frontmost and its focused window is exactly this one
    (or this cannot be determined and the application has ≤ 1 window) → send the application `⌘W` (on GNOME: ask
    the window to close — `Meta.Window.delete`, which removes this entire workaround mechanism).
-3. If there is a successor → **select** it (without announcing and without explicit focusing).
+3. If there is a successor → once the window is really gone (an application may ask about saving
+   first), select it, and focus it when the closed window was the one in use.
 4. If the window was on the current workspace and there is no successor (the last window of the workspace was closed) →
    **hold the workspace** for 2 s: if during this time the system itself moves the user to another
    workspace (e.g. by activating another application), and the user did not ask to change workspace within the
    last 0.5 s and no WindowQueue jump of its own is in progress → return to the emptied workspace (once).
-   A user request to change workspace cancels the hold. The strip then shows an empty slot.
+   Any request to change workspace or focus a window elsewhere cancels the hold. The strip then shows an empty slot.
 5. Refresh the window list after 0.4 s and after 1.2 s (the system may have moved another window here).
 
 With several aimed windows: `close` for each in turn (each computes its own successor), then the popup
 "Closed N windows".
+
+#### 7.5 Declutter (`declutter`, `⌥D`)
+
+Moves and, where it has to, shrinks windows so that none covers another, changing as little as possible
+(`Declutter`; tests in `DeclutterTests`, `DeclutterLimitsTests` and `PlacementFuzzTests`).
+
+1. **Which windows** (`Declutter.candidates`): every window on screen, or with several aimed only those;
+   not minimized ones, nor ones whose workspace is known and is not in `spaceOrder` (when that is not
+   empty), which are in macOS fullscreen or Split View. Fewer than two → popup "Nothing to declutter".
+   Each screen is done on its own, in the tiling area (§6.2) less the `outer` gap.
+2. **Starting frames** (`Declutter.start`): a free window's own frame with its preferred size applied; a
+   tiled window's frame as it is; for a tiled window in fullscreen mode (`maximizedID`), its preferred
+   size, or else the frame it had in the layout, never the full-screen one.
+3. **Arranging** (`Declutter.arrange`): windows that do not overlap once inside the area stay. Otherwise the
+   area is cut in two again and again where that disturbs the windows least, and each ends up in a cell of
+   its own.
+   - Every cut leaves both sides enough room for what their windows need, which is found by packing them, in
+     rows and columns or, for few enough different sizes, in every way that straight cuts allow. A window
+     needs at least the smallest size it accepts, and 320 × 220 unless it is smaller already.
+   - When not all of that fits, preferred sizes give way first, then the 320 × 220, then the smallest sizes
+     themselves, all shrinking alike.
+   - Windows are cut apart in the order they stand in; they change places only when nothing else fits.
+   - When the smallest window comes out under 3/4 of what all could have at once, the arrangement is made
+     again with at least 95 % of that for each. Six maximized windows become 3 × 2.
+4. **Placing** (`Declutter.settle`): a window known to come out bigger than its cell is moved to lie inside
+   the area. One that lands at another size than asked is probed, or its size taken as a guess, as in tiling
+   (§6.6, size limits), and the arrangement is made again from the starting frames, 3 times at most. An app
+   that resizes late sets this off when its refusal is noticed, within 10 s and only while the windows are
+   still where they were put, on the same workspace and not maximized since.
+5. A window that is moved leaves its tiled group, and fullscreen mode ends if it was on for it. Popup
+   "Decluttered N of M windows", or "Nothing to declutter".
+
+With size limits switched off in Settings (`respectWindowSizeLimits`) no smallest or largest size is known.
 
 ---
 
@@ -2469,26 +2594,45 @@ With several aimed windows: `close` for each in turn (each computes its own succ
    the selected window.
 2. Workspace N = the user's N-th (from 1) workspace in numbering order **across all monitors**.
    No windows, no such workspace, or the move mechanism unavailable → nothing (no popup).
+   A window in macOS fullscreen stays in its space and is "left behind" without any attempt.
 3. Move — **the user goes along with the windows** to the target workspace:
-   - macOS: first an attempt to move individual windows via the WindowServer; whatever did not get through —
+   - macOS: first an attempt to move individual windows via the WindowServer (given up for the rest of the
+     run after two complete refusals; up to macOS 27.2 the first way works, §2.8); whatever did not get through,
      by assigning the whole application to the workspace, but **only** if the application has no other
      non-minimized windows besides the moved set and besides the target. The result is read
      back: "arrived" (including those that were already there) and "left behind".
-   - macOS, fallback for the left-behind ones ("drag"): the window is raised to the top, and the grab point
+   - macOS, first fallback for the left-behind ones (`DockCarry`): the Dock is told that the window is
+     being dragged, 0.05 s later its "Switch to Desktop N" shortcut is pressed, and once the target is on
+     show (≤ 1.5 s) the Dock is told that the drag is over. The window has 0.3 s to be there. The pointer
+     and the frame do not change; about 0.35 s in all. Only for a window that is not minimized, between
+     ordinary desktops of one monitor, with no mouse button held; given up after two refusals without a
+     success. A target already on show is left first, for the window's own desktop. The Dock is told
+     to let go on every way out, on quitting, and at launch in case an earlier run was killed.
+   - macOS, last fallback ("drag"): the window is raised to the top, and the grab point
      (middle of the width, 5 px below the top edge) must hit exactly that window — otherwise give up.
-     Simulated: left button press, move by 1 px, switch to the target with a carrier window
+     Simulated: left button press, move by 1 px, **pointer put back where it was** (the window stays
+     held; the pointer is away for about 0.1 s), switch to the target with a carrier window
      (not ⌃N — the user may still be holding ⌥⇧ from the shortcut, and ⌃⌥⇧N is not a Mission
-     Control shortcut), wait for the target (≤ 2 s + 0.2 s), release, restore the cursor, verify.
+     Control shortcut), wait for the target (≤ 2 s + 0.2 s), release, restore the cursor, put the window back at
+     the frame origin it had, verify.
+     With a mouse button held down nothing is pressed and the window stays, since it may be the user's own drag.
+     Where the window is gets read again right before the press. One the Dock delivered late has arrived,
+     and one that closed is left alone and is not named as having stayed.
+     A window on another monitor than the target is not held: it would stay on its monitor. The target
+     is shown and the window put on that screen, where a move to that monitor would put it (≤ 1 s to
+     arrive).
      A window from another desktop is visited first. When no window arrived, the user returns to the
      original desktop. Meanwhile any further move is ignored, and focus follows mouse is
-     suspended. (Minimizing does not work: macOS 26 restores the window to its former desktop.)
+     suspended. When the user goes to another workspace or a window there on the way, the window is let go at once and
+     nothing takes them back. (Minimizing does not work: macOS 26 restores the window to its former desktop.)
    - GNOME: each window can be moved separately (`change_workspace_by_index`), the fallback is unnecessary;
      "left behind" = only actual failures.
-4. Arrived windows move in the queue to the target workspace's block (after its last window, or —
-   when there are no windows there — before the first window of a later workspace, or to the end), keeping
+4. Arrived windows that were elsewhere before (one already there keeps its place) move in the queue to the target workspace's block (after its last window, or,
+   when there are no windows there, before the first window of a later workspace, or to the end), keeping
    their mutual order.
 5. The first (in the order of the moved ones) window that arrived becomes selected and focused —
-   this takes the user to the target workspace, if they are not there yet.
+   this takes the user to the target workspace, if they are not there yet. The cursor follows only
+   when that workspace is on another monitor than the cursor; otherwise it stays where it is.
 6. Popup (regular, disappears after `toastDuration`, next to the icon):
    - some left behind → **"<application name of the first left-behind> stayed where it was"** + when
      left behind > 1: **" and K more"** (K = count − 1); subtitle **"It could not be moved to
@@ -2509,7 +2653,8 @@ Details of the mechanics are in the chapter on workspaces; the controller does t
   only; "Carry an invisible window there" (default) — carrier jump, falling back to the shortcut;
 - after 0.8 s checks whether the target is visible; if not, and the user is still on the original
   workspace → retries (1st retry: jump, falling back to the shortcut; 2nd: shortcut), at most 2 retries;
-  if the user is already somewhere else — gives up.
+  if the user is already somewhere else, or has since set out for another workspace, by focusing or moving a
+  window there, it gives up.
 On GNOME `workspace.activate_with_focus(window, time)` / `activate(time)` is enough.
 
 ---
@@ -2529,7 +2674,7 @@ Settings. No popup.
 Toggle: open → close; closed → open (only if the queue is not empty).
 
 **Appearance**: a non-activating panel (does not take focus), width 560 pt; query field 52 pt high
-with a magnifier icon and 19 pt text — with an empty query a grey placeholder **"Search windows"**; below
+with a magnifier icon and 19 pt text, with an empty query a grey placeholder **"Search windows"**, and one too long shows its end; below
 it (when there are results) a 1 pt separator and a list of 44 pt rows, max. **8 visible** (the rest
 scrolls; the highlighted row is scrolled to the middle). Row: application icon 22×22, window title
 (or application name for an empty title), below it the application name (smaller, grey), on the right the
@@ -2545,7 +2690,7 @@ minimized ones, if they are in the queue). Empty query → queue order. Otherwis
 matching against the text "<application name> <title>", only matches, descending by score (ties in
 queue order):
 - the query is split into words on spaces; **every** word must match (scores add up);
-- case-insensitive comparison;
+- comparison ignores case and accents;
 - word as a contiguous substring: score 100 − min(index, 40), +25 if it starts at a word start
   (index 0 or the previous character is one of: space `-` `_` `.` `/` `:` `—` `–` `(` `[` `|` `,` `'`);
 - if there is no substring — "gapped" matching: the word's characters in order, each at its first
@@ -2558,16 +2703,22 @@ queue order):
 limit **30 s** → close):
 - Esc → close;
 - Return / Enter → choose the highlighted result (no results → nothing);
-- ↑ / ↓ → previous / next result (wrapping); Tab → next;
+- ↑ / ↓ → previous / next result (wrapping); Tab → next, ⇧Tab → previous;
 - Backspace → delete the last character of the query;
 - any other key → the characters it would type (taking Shift/Option into account, e.g. "ą"), appended to
   the query if non-empty and free of control characters; otherwise ignored;
 - every query change moves the highlight to the first result;
-- all keys are swallowed — global shortcuts (including `⌥Space`) do not work while the finder
-  is open; it is closed with Esc, a choice, or the timeout.
+- when windows open or close meanwhile, the list follows and the highlight stays on its window (or, with
+  that gone, on the row in its place);
+- all keys are swallowed: global shortcuts do not work while the finder is open, except its own, which
+  closes it. Keys held with ⌘ or ⌃ are ignored rather than typed;
+- a click outside the finder, also on the strip and other WindowQueue panels, closes it, and goes to whatever was
+  clicked. The wheel over the strip closes it too. So do Esc, a choice, and the
+  timeout.
 - Click on a row → choice.
 
-**Choice**: close the finder, select the window (without announcing) and focus it (§15, with cursor
+**Choice**: close the finder, end focus mode if the window is covered by the fullscreen one, select the
+window (without announcing) and focus it (§15, with cursor
 warp).
 
 While the finder is open: tapping the super key does nothing, focus-follows-mouse is suspended.
@@ -2582,6 +2733,17 @@ While the finder is open: tapping the super key does nothing, focus-follows-mous
   `com.runningwithcrayons.Alfred`), which shows their bar; if it is not installed → Spotlight.
 - Settings show Raycast/Alfred as available only when they are installed.
 - In aiming mode the mode closes first (releases the keyboard), and only then does the launcher open.
+- With several monitors the launched window is brought to the monitor being worked on, which is the selected
+  window's or an empty monitor the user was just sent to with only the pointer (by a monitor shortcut,
+  or by the shortcut of an empty workspace on show there). The latter counts only while the pointer is
+  still on that monitor and nothing else has been selected. A window counts as the launch's for 20 s, and only
+  while the user has not been in another window for 3 s, unless its app started after the launch. When the
+  shortcut opens the app itself, picking another window or workspace later than 3 s after it ends that too, as
+  does a command that fails. A click in the window already selected is not going elsewhere. Each such shortcut
+  waits for a window of its own and is judged by where the user was when it was pressed (`PendingLaunches`). An app
+  started since goes with the launch that started it. Otherwise a window goes to the earliest one meant within
+  3 s of the latest, and older ones then only wait for an app slow to start. So does a launch by a direct
+  shortcut served by a second window of an app that had one less than 3 s before, until the user goes on. Opening a launcher replaces everything waited for.
 - GNOME: the Spotlight equivalent = search in the Activities overview (`Main.overview.show()` with
   the search field focused) or a configured external launcher (command).
 
@@ -2604,24 +2766,26 @@ In aiming mode the mode stays (the strip unfolds/folds under the aim); the tile 
 
 ---
 
-### 13. Screen recording (`toggleRecording`, `⌥V`)
+### 13. Window recording (`toggleRecording`, `⌥V`)
 
-- **Start** (when nothing is recording): start recording the **whole screen** to the file
-  `"Recording <date>.mov"` in the user's screenshot directory (§14 "Directory"), where `<date>` =
-  `yyyy-MM-dd 'at' HH.mm.ss` (e.g. `Recording 2026-09-24 at 14.03.22.mov`); on a name collision:
-  `… (2).mov`, `… (3).mov`… On macOS: `screencapture -v <path>` as a process running until
-  interrupted. GNOME: e.g. D-Bus `org.gnome.Shell.Screencast.Screencast` (a .webm/.mp4 file in
-  `~/Videos/Screencasts` or the same directory as screenshots).
-  Centred popup: **"Recording the screen"** / **"<shortcut> stops it and saves the file"**.
-- **Stop** (when recording): send the process SIGINT (this is how the tool finalizes the file). Popup:
-  **"Recording saved"** / file name without extension (e.g. `Recording 2026-09-24 at 14.03.22`).
-- When the recording process ends on its own, the "recording" state goes off.
-- Failed start: the code returns "not started, no file", so **"Recording saved"** /
-  **"The recording has been written"** is shown (a misleading message — recommended in a reimplementation: a separate error
-  popup).
+- **Start** (when nothing is recording): records the **selected window alone** (the one under the aim, in
+  aiming mode), without other windows, the desktop or the strip, wherever it is, with the pointer, at up
+  to 60 frames a second. On macOS: a ScreenCaptureKit stream filtered to the window, writing through
+  `SCRecordingOutput` (macOS 15 and later). The file is `"<window name> <date>.mov"` in the user's
+  screenshot directory (§14 "Directory"), named like a screenshot; on a name collision `… (2).mov`…
+  Characters a file name cannot have become `-`, and leading dots go, which would hide the file.
+  Centred popup: **"Recording <application>"** / **"<shortcut> stops it and saves the file"**.
+- A press while the recording is still starting is ignored. The recording state goes on once it runs.
+- **Stop** (when recording): ends the stream and waits for the file to be finished, 2 s at most. Popup:
+  **"Recording saved"** / file name without extension.
+- When the recording ends on its own (the window closed, the disk is full), the state goes off and a popup
+  says **"Recording ended"** with the file name and the reason.
+- Quitting WindowQueue while recording finishes the file first (waits at most 3 s), signals included.
+- Failed start: **"Recording didn't start"** / **"The window could not be recorded"**. Without Screen Recording
+  access: **"Screen Recording access needed"** and where to give it.
 - **Indicator**: while recording is in progress, the workspace badge on the strip is replaced by a red,
   pulsing recording symbol (60% of the icon size) on a reddish background (16%), with the tooltip
-  "Recording the screen". Action tile: "Record" ↔ "Stop".
+  "Recording a window". Action tile: "Record" ↔ "Stop".
 - In aiming mode the mode stays open.
 
 ---
@@ -2679,7 +2843,12 @@ Every focusing by the controller:
   works the same way). Scrolling "down" (content up) = next window.
 - **Outside aiming**: the selection moves immediately by that many steps in the cycle (with the name popup), and
   **focus is deferred**: each scroll cancels the previous deferral; after `scrollFocusDelay`
-  (default **0.5 s**) without scrolling the selected window is focused (without cursor warp).
+  (default **0.5 s**) without scrolling the selected window is focused (without cursor warp). A
+  workspace switch, any other focus (hover included), going to an empty monitor, a launch, aiming and
+  opening the finder call it off, and so does a click in another app. After such a click, the finder, a
+  launch, a workspace switch, going to an empty monitor, or aiming left without a choice, the selection
+  goes back to the window that has the keyboard. (Not for a switch made by focusing a window there, which
+  can be the one scrolled to.) A correction that falls due while aiming is made when aiming ends without a choice.
 - **In aiming**: each step moves the aim (like `[`/`]`), nothing is focused.
 
 ---
@@ -2689,14 +2858,15 @@ Every focusing by the controller:
 - **In aiming, ≥ 2 aimed**: close the mode, create a group from the aimed windows (in
   queue order; windows leave their previous groups, groups < 2 disappear; number = smallest free from 1),
   select the first aimed window (without focusing; the group becomes open — the group panel next to the
-  strip). Centred popup **"Grouped N windows as group G"** / **"WindowQueue"**. Aiming at a
-  group as a whole and pressing `G` again recreates the group (may change its number).
+  strip). Centred popup **"Grouped N windows as group G"** / **"WindowQueue"**.
 - **In aiming, 1 aimed**: popup **"Aim at two or more windows to group them"** / **"Shift-click
   or Shift with the arrows"**; the mode stays open.
+- **In aiming, on one group** (its entry, or one of its windows) → close the mode and dissolve that group. The selection
+  and the keyboard stay where they are.
 - **Outside aiming**: selected window in a group → dissolve that group (the windows stay in the queue in their
   places), popup **"Ungrouped N windows"** / **"WindowQueue"**. Otherwise popup **"Nothing to
   ungroup"** / **"Select a window in a group, or aim at several to make one"**.
-- Hovering the pointer over a group entry on the strip: pinned popup **"Group G — N windows"** /
+- Hovering the pointer over a group entry on the strip: pinned popup **"Group G, N windows"** /
   **"Click to open it in a strip of its own"** (disappears when the pointer leaves).
 
 ---
@@ -2736,7 +2906,7 @@ the previous one.
 | Aiming at a single window | next to the icon on **every** strip, pinned, with window preview (if `showWindowPreview` and access is granted) | window title | application name |
 | Holding/hovering an icon | next to the icon, pinned, with preview | window title | application name |
 | Hovering the stack tile | next to the icon, pinned | "+N window hidden" / "+N windows hidden" | "<fullscreen shortcut> restores the maximized window and brings them back" |
-| Hovering a group entry | next to the icon, pinned | "Group G — N windows" | "Click to open it in a strip of its own" |
+| Hovering a group entry | next to the icon, pinned | "Group G, N windows" | "Click to open it in a strip of its own" |
 | Tiling with no free workspace | centred | "Tiled where they are" | "No workspace on this monitor is free for the layout, and macOS would not add one" |
 | Tiling, some windows did not arrive | centred | "Tiled N windows" | "K would not leave its workspace" |
 | Fullscreen with several aimed | centred | "Fullscreen takes one window" | "Aim at a single window, or tile the group with Return" |
@@ -2751,7 +2921,7 @@ the previous one.
 | Several to the end of the queue | centred | "Moved N windows to the end of the queue" | "WindowQueue" |
 | Move to workspace — OK | next to the first window's icon, regular | window title or "N windows" | "Moved to workspace N" |
 | Move — window stayed | next to that window's icon, regular | "<App> stayed where it was" [+ " and K more"] | "It could not be moved to workspace N" |
-| Recording start | centred | "Recording the screen" | "<shortcut> stops it and saves the file" |
+| Recording start | centred | "Recording <application>" | "<shortcut> stops it and saves the file" |
 | Recording stop | centred | "Recording saved" | file name without extension (or "The recording has been written") |
 | Screenshot without permission | centred | "Screen Recording access needed" | "System Settings › Privacy & Security › Screen Recording" |
 | Screenshot failed | centred | "Nothing captured" | "The window could not be photographed" |
@@ -2763,7 +2933,7 @@ the previous one.
 
 Other fixed UI texts from this chapter: action tile titles (§5.8), "N windows" and the layout menu
 hints (§5.9), the "Search windows" placeholder (§10), status bar menu items (§18), the recording
-indicator tooltip "Recording the screen" (§13).
+indicator tooltip "Recording a window" (§13).
 
 ---
 
@@ -2775,7 +2945,7 @@ indicator tooltip "Recording the screen" (§13).
 | Double-tap window (from opening the mode) | 0.4 s |
 | Mode reveal delay (when there is a double-tap action) | 0.4 s |
 | Keyboard inactivity limit: aiming / finder | 15 s / 30 s |
-| Wait for windows to gather before tiling | 0.9 s |
+| Wait for windows to gather before tiling | until they are there, 0.9 s at most |
 | Re-laying out groups that lost windows | +0.4 s |
 | Guard time after laying out/fullscreen (frame changes treated as "own") | 2 s |
 | Reading tiled-group frames after laying out | +2 s |
@@ -2819,13 +2989,74 @@ focus), `refresh`, `dump` (write the state to the log file). On GNOME the equiva
 3. The arrow pointing "into the screen" does not enter a group aimed at as a whole (it moves the aim); a
    group is entered with Return or a click (§5.5).
 4. Clicking a window in the group panel during aiming focuses it without closing the mode.
-5. A failed recording start shows "Recording saved".
+5. (Fixed: a failed recording start says so.)
 6. The 15 s inactivity limit also closes a mode opened with the mouse, even though clicks do not renew it.
 7. All aimed windows moved with `⌥⇧↖`/`⌥⇧↘` when they span the whole visible slice: the queue
    does not change, yet the popup still says "Moved N windows…".
 8. A quick `⌥` + navigation key in the mode may be read as a super key tap (§5.5).
 9. Tiling always uses the focused screen's area, even when the target workspace is on another
    monitor.
+
+### 23. Custom commands
+
+Shortcuts of the user's own that run a shell command, such as super+Return opening a new terminal
+window. There are none by default.
+
+**File.** `$XDG_CONFIG_HOME/windowqueue/commands.json`, or `~/.config/windowqueue/commands.json`
+when that variable is unset or empty. It is the only place the commands are kept (not the
+preferences), so it can be versioned with dotfiles. It may be a link, and saving writes to the file it points
+to. While that file is missing there are no commands, and saving is refused so that the link stays. An example:
+
+```json
+{
+  "commands" : [
+    { "keys" : "super+Return", "name" : "New Ghostty window", "run" : "open -na Ghostty" }
+  ]
+}
+```
+
+- `keys` (required): modifiers and one key joined by `+`, case and spaces around `+` ignored.
+  Modifiers: `super` (the super key chosen in Settings, and it follows a change of it), `ctrl`/`control`,
+  `alt`/`opt`/`option`, `shift`, `cmd`/`command`. Keys: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Return` (`Enter`),
+  `Space`, `Tab`, `Escape` (`Esc`), `Delete` (`Backspace`), `ForwardDelete`, `Home`, `End`, `PageUp`,
+  `PageDown`, `Left`, `Right`, `Up`, `Down`, `#<key code>` for a key without a name (`#82`), and the punctuation keys `[` `]` `-` `=` `;` `'` `,` `.` `/` `\` and the grave accent, named by
+  their place on a US keyboard. At least one modifier. Written back as `super`, then `ctrl alt shift cmd` (the order of ⌃⌥⇧⌘),
+  then the key: `super+shift+T`.
+- `run` (required): run as `<login shell> -l -c <run>` (csh and tcsh without `-l`, which they do not take there) from the home folder, with no input or output,
+  without waiting. The login shell is the account's (`pw_shell`), not `$SHELL`.
+- `name` (optional): what Settings and the failure popup call it; without one, the command itself.
+- An empty `run` registers nothing and takes no keys from other commands.
+- Fields WindowQueue does not know, in the file or in an entry, are kept when Settings saves.
+- No `commands` key means no commands. A missing file means no commands.
+
+**Reading.** At launch, then whenever the file changes on disk (both the folder and the file are watched, through
+links too, because some editors move a new file over the old one and others write into it; a change is
+read only when the bytes differ from the last read or write). A file that is not valid JSON, or an entry without `keys` or `run`, leaves the commands
+read before live, and Settings shows the reason, naming the entry (`commands[1] has no "run"`).
+
+**Which keys work** (in this order): every built-in action's shortcut first (the monitor ones only in
+multi-monitor mode), then the commands in file order. A command whose keys do not parse, or that are
+already taken by an action or an earlier command, is not registered; Settings says why under it. The
+⌥Tab/⌘Tab cycling extras step aside for a command on their keys, as they do for an action. A command
+whose keys another app holds is not registered either, and Settings says so.
+
+**Running** (`run(_:)`): cancels a pending super key tap; in aiming mode ends the mode without
+confirming (the command usually hands the keyboard to a new window); notes a launch so a window that
+appears goes to the monitor being worked on (as the launcher does, §11); runs the command. A non-zero
+exit shows a popup: “<title> failed” / “It exited with status N”, or “The shell did not start”. One ended by
+SIGTERM, SIGINT, SIGHUP or SIGKILL was stopped on purpose and shows nothing. 5 s after a successful exit only a window
+of an app that started since the launch can still be its own.
+
+**In aiming mode** the mode has the keyboard, so commands are matched there: after an extra aiming key
+and an action's exact shortcut comes a command's exact shortcut; for a bare key, after the actions
+on super plus that key comes a command on super plus that key.
+
+**Settings › Shortcuts › Commands**: the file's path, “Open the File” (writes an empty file first if
+there is none; opens in the app that handles JSON, or TextEdit), “Show in Finder”, one row per command
+(name, shortcut recorder, command, remove), “Add Command”. A recorded shortcut holding all of the super
+key's modifiers is written with `super`. Name and command are saved on Return or when the field loses
+focus; every save starts from the file as it is on disk, then rewrites it (pretty-printed, sorted keys). While the file cannot be read the
+rows and “Add Command” are disabled, so Settings never writes over the user's broken edit.
 
 ---
 
@@ -2894,7 +3125,10 @@ Step 1 – the "seed" from the window server. A window is a candidate when **all
 Desktop elements are skipped (`excludeDesktopElements`).
 
 Step 2 – enrichment via AX, for each application:
-- On first seeing an application, WindowQueue enables its accessibility tree
+- Only applications worth asking are asked, listened to and switched into the modes below: regular
+  ones always, accessory ones only once they own a window that passes step 1, or while they have a
+  window in the queue (a minimized one is not ordered-in and no longer passes step 1).
+- On first seeing such an application, WindowQueue enables its accessibility tree
   (`AXManualAccessibility = true` – Chromium/Electron do not build it by default). Repeated after every
   activation of the application (some accept it only when they are in front).
 - If the application returns an **empty** AX window list, once per its lifetime WindowQueue sets
@@ -2909,15 +3143,21 @@ Step 2 – enrichment via AX, for each application:
   windows are not ordered-in) – this is how minimized windows enter the queue. A non-minimized window
   unknown to the server is skipped.
 
-Step 3 – popup filter (only for applications that are "blind" in AX). The window server does not distinguish
-tab tooltips, menus, download bubbles or hints from real windows. A window is a
-**suspected popup** when: its application has ≥ 2 windows; the window has no title (without Screen Recording
-none has one); there is another window of the same application on **the same workspace**, at least
-twice as large in area, and their intersection covers ≥ **85%** of the suspect's area.
-The suspect is removed only if AX has not "vouched" for it as a standard window **and** its
-application has neither now nor ever before (`everListedPIDs`) listed any window via AX.
-(An application that lists windows – e.g. a terminal – simply skips those from other workspaces; guessing
-by geometry would throw out a small terminal lying on top of a large one.)
+Step 3 – popup filter (`PopupFilter`). The window server does not distinguish find bars, tab
+previews, menus or download bubbles from real windows. A window that AX vouches for as a standard one
+is never a popup. Any other one is dropped when either holds:
+- the window server names a **parent** for it, and that parent is a window of the same application
+  (Chrome's find bar, for example);
+- it has **no title**, and at least **85%** of its area lies within another window of the same
+  application on the same workspace that is at least twice as large, **and** the application's own list
+  backs this up: it lists its windows on this shown workspace and leaves this one out, or it has never
+  listed any window (`everListedPIDs`). Without that condition a small real window lying on top of a
+  large one, on a workspace not in view, would be thrown out.
+
+A window dropped once stays dropped on every later refresh, even when neither condition holds any more
+(a busy application lists nothing for a while), until its application calls it `AXStandardWindow` in so
+many words or the window is gone (`PopupFilter.Remembered`). A guess by geometry alone about an application that
+has not listed any window yet holds only for that one look.
 
 Step 4 – fallback "ghost" filter: only when the ordered-in check is unavailable. Then
 on the current workspace AX is authoritative: a window without an AX element, on the current workspace, from
@@ -2965,7 +3205,7 @@ model). Window equality for UI refresh purposes: id, title, minimized state, wor
 | Timer every **0.4 s** | read workspace state (1.8); when something changed → delayed refresh |
 | Window AX notifications: creation, element destruction, window focus change, title change, minimize, deminimize | delayed refresh |
 | Application launch | observer registration + delayed refresh; after **2 s** re-registration (a freshly launched application accepts the registration but delivers nothing until its AX is up) and reading of its focused window |
-| Application termination | deregistration, forgetting AX flags, delayed refresh |
+| Application termination | deregistration, forgetting AX flags; delayed refresh only when it had a window in the queue |
 | Application activation | observer registration (if missing), re-enabling AX on the next refresh, adoption of its focused window (1.6), delayed refresh |
 | Active workspace change (system notification) | immediate read of workspace state + delayed refresh |
 | Opening Settings | refresh after 0.3 s (the own Settings window should appear quickly) |
@@ -2974,9 +3214,20 @@ model). Window equality for UI refresh purposes: id, title, minimized state, wor
 | Moving windows to a workspace | refresh after 0.3 s |
 | "Refresh windows" menu item, debug command `refresh` | immediate refresh |
 
-"Delayed refresh" = **debounce 0.15 s**: each subsequent request cancels the previously
-scheduled one. AX observers are registered for every application from 1.1 at startup (except
-its own process).
+Applications that own no window of any kind are not asked for their windows. Accessory ones are neither
+asked nor observed until they own a real window (1.2, step 1). At the first look one that is not on display counts
+too, as it can be minimized. Most are helpers that live for a few
+seconds with a hidden or tiny window at most. Every refresh looks again, so one whose window appears later
+is picked up then (activating it also brings an observer). A closing application causes a refresh only when it had a queued window; one without a
+process id (the iOS Simulator) is matched by its bundle identifier. The `AXManualAccessibility` and
+`AXEnhancedUserInterface` requests are logged only for applications with a window in the queue or about
+to enter it.
+
+"Delayed refresh" = one refresh **0.15 s** after the request (`RefreshSchedule`). A request made while one is
+scheduled only ever brings it forward, never puts it off, so a stream of notices cannot hold it up. One more
+refresh follows at the moment the last request asked for, since a change can show only then. A changed title
+alone asks for one after 0.5 s, and does not count as activity for the focus outline. AX observers are registered at startup for every regular application, and for
+accessory ones with a real window (except its own process).
 
 Window **move** and **resize** notifications do not refresh the queue – they are
 passed on as geometry events:
@@ -2988,6 +3239,11 @@ passed on as geometry events:
 
 #### 1.6 Adopting an external focus change into the selection
 
+**Which window is focused** (`FocusedWindow`, used here, in 3.4 and in 5). `AXFocusedWindow` alone is
+not reliable. Firefox-based browsers can go on naming a window closed long ago, and a dialog or a find
+bar is no window of the queue. When the focused window is not on display, or is neither standard nor
+queued, the application's `AXMainWindow` counts instead, provided it is on display.
+
 When the user changes focus themselves (click, Cmd-Tab, another program), the selection in the queue should follow
 it, **without** showing the title bubble (`announce: false`). Rules:
 1. If WindowQueue is currently bringing a window into focus (`WindowFocuser.pendingTargetID` set)
@@ -2995,11 +3251,27 @@ it, **without** showing the title bubble (`announce: false`). Rules:
    window and would pull the selection back).
 2. If the window is not yet in the queue (a new window takes focus before enumeration sees it) –
    remember its id as pending; after the next merge, when the window is there, select it (unless
-   focusing of another window has started in the meantime). Only the last one is remembered.
+   focusing of another window has started in the meantime, or rule 3 applies by then). Only the last one is
+   remembered.
 3. If an empty slot is shown and the reported window lies on a **different** workspace than the slot –
    ignore (a window just sent away from the empty workspace may still hold the application's focus; it must not
    take the selection away from the slot the user is looking at).
-4. Otherwise – select.
+4. If it is the window WindowQueue focused last and the wheel has picked another one since, which gets its focus
+   once the wheel rests – ignore.
+5. Otherwise – select.
+
+An application that answers with no window at all, focused or listed, is asked again as below, and then its
+frontmost queued window on screen is taken, unless one of its windows in view is selected already or something else
+was picked meanwhile.
+
+An application that had the focus all along gives no notice of it. So on arrival at a workspace, after a
+click that ended a focus request, and when a request gave way to a newly opened window, the frontmost
+application is asked for its window (`followFront`). It is selected only if it is on a workspace in view
+and nothing was chosen in the meantime. One not in the queue yet is remembered as in rule 2. An application that is activated while busy is asked up to
+five more times.
+
+A minimized window is known only from its application's own list, so while the application does not
+answer, its minimized windows stay in the queue as long as the window server has them.
 
 #### 1.7 New windows – behaviour summary
 
@@ -3012,8 +3284,26 @@ re-registration after 2 s or at the 3 s timer.
 
 Read: the current workspace of the screen with the strip, its number, whether it is fullscreen, the order of
 all workspaces. The model receives **only changed** values (every assignment redraws
-the strip). First the order (the empty slot is computed from it), then the current workspace. When the
+the strip). First the order (the empty slot is computed from it), then the current workspace, its
+number and the current monitor. When the
 current workspace changed → callback `onActiveSpaceChanged` (used for "holding" a workspace, 2.8).
+
+**Going to another monitor** (`goTo`, `MonitorHold`; only with several displays). macOS makes another
+screen the main one only once a focus has landed there, so when WindowQueue takes the user to a
+monitor, the model's current monitor and workspace (the one that monitor has on show) change at once,
+and the reads above keep to that monitor instead of the main screen's for as long as:
+- the focus of a window WindowQueue focuses (shortcut, strip, finder, moving windows) is still under
+  way, neither landed nor given up, at most **3 s**;
+- the main screen has not followed a hover focus made without a raise, at most **0.6 s**;
+- `scrollFocusDelay` + **1.6 s** have not passed since the last wheel step over that monitor's strip,
+  by when the window has been focused;
+- aiming mode, started or continued on that monitor's strip, is open.
+
+The latest such move replaces the earlier one. A left click in another application ends it at once, and so does
+disconnecting that monitor; the main screen then decides again, which is what makes a click on another
+monitor's bare desktop work. A monitor with nothing to focus is not gone to this way (only the pointer
+is sent). A focus the user makes themselves in another application reads the state again right away.
+Windows moved to another monitor are noted there at once, ahead of the next list refresh.
 
 The 0.4 s poller additionally compares "what each screen shows" (workspace number / fullscreen per
 display); if only that changed (e.g. a second monitor switched to another workspace), it forces
@@ -3080,6 +3370,10 @@ is focused via the full focus path (3.1, with the cursor warp according to the p
 A number out of range (greater than the number of workspaces): there is no target identifier, so
 there is no verification; only sending the ⌃N shortcut remains (when N ≤ 9).
 
+"Already there" (`SpaceTravel`): during the slide the workspace being left still counts as the one on show.
+So for 1.2 s after a request, going back to it is a real switch, and the starting point of that switch
+is the workspace the slide leads to.
+
 #### 2.3 Verification and retry chain (`ensureArrived`)
 
 Each method can "silently do nothing", so after a request:
@@ -3093,6 +3387,21 @@ Each method can "silently do nothing", so after a request:
 4. Retry no. 1: carrier jump (and when unavailable – ⌃N). Retry no. 2: ⌃N. After two
    retries – log "could not switch" and stop. Each retry again waits 0.8 s.
 In total at most ~2.4 s of attempts.
+
+**Actions during the slide.** Until the target is showing, the selection is a window of the workspace
+being left. Actions on the selected window (close, fullscreen, maximize, minimize, move, group, label,
+size, bind, record, screenshot, send to a workspace or monitor), declutter and cycle steps therefore wait, looking
+every 0.05 s (`HeldActions`), and then run in the order they were pressed. The actions act on the
+selected window if it is on the target, otherwise on the one last used there, otherwise on the one in
+front; with no window there they do nothing. They are dropped when the jump never lands, when another
+workspace is asked for meanwhile, or when aiming has begun. Everything else, ending a recording or a
+group lock included, runs at once.
+When cycle steps pressed before them lead to a window that needs no slide (in macOS fullscreen, or on
+another monitor), they act on that window, provided the target came on show. An action that leads on to
+another workspace takes the ones after it along. What follows a close (`HeldActions`) waits until the window
+is gone, 2 s at most, and acts on the one that takes over, or the window of the same app macOS picked instead. If the window stays, or another one or another
+workspace has been picked meanwhile, the rest is dropped. While a window is being carried to a workspace (§2.8),
+actions wait for the carry to end.
 
 #### 2.4 "Carrier window" jump (`SpaceSwitcher.jump`)
 
@@ -3157,6 +3466,7 @@ Contract: the user closed a window – they did not ask to travel. When the clos
 activate another application and – with switching on activation disabled – can move the user
 somewhere else.
 - After such a close set the "hold" = (current workspace, valid for **2 s**).
+- A click in another application, or launching an application, clears it. Opening a launcher shortens it to 0.5 s. The user is on their way elsewhere.
 - On every change of the current workspace (`onActiveSpaceChanged`):
   - the hold has expired → clear it;
   - the user asked for a workspace change within the last **0.5 s** or a WindowQueue jump is on its
@@ -3172,24 +3482,31 @@ aiming mode (aiming; the mode ends) – to workspace N; **the user goes there to
 windows**.
 1. No windows, number out of range, no mechanism, or a previous drag move is in progress
    → nothing.
-2. **Per-window** attempt: a request to the window server to move the list of windows (several
-   equivalent calls, because it is not known which one an ordinary application is allowed to use).
-   The server moves asynchronously, so up to **6 reads every 40 ms**; windows still not in place move
-   on. On macOS 26 none of these calls work for other apps' windows (including `SLSSpaceSetCompatID` +
-   `SLSSetWindowListWorkspace` — error 1006).
+2. **Per-window** attempt (`SingleWindowMover`), one way of asking after the other for the windows still
+   elsewhere:
+   a. `BridgedWindowMove`: SkyLight's `SLSBridgedMoveWindowsToManagedSpaceOperation`
+      (`initWithWindows:spaceID:`, then `performWithWMBridgeDelegate`), kept alive until the windows have
+      moved. It moves only the windows named; the pointer, the focus and the workspace in view stay. Measured
+      on 27.2.1 (2026-12-23): 100 of 100 moves of Chrome, Firefox, Ghostty and VS Code windows, 16 ms at
+      worst, also for minimized windows and several at once. Not used for a window on a macOS fullscreen
+      space, nor to a desktop of another monitor: the window keeps its frame, so there it has to be placed too. According to other projects it works from macOS 26.4 and is refused from 27.3.
+   b. the older window server calls, which macOS 26 and later refuse for other apps' windows.
+   None reports a refusal, so the windows' workspaces are read back after 3, 7, 15, 30, 60, 120 and 240 ms.
+   A way refused twice without ever having worked is not tried again until WindowQueue restarts. Windows
+   still not in place move on.
 3. **Per-application** fallback: assigning the whole application to a workspace ("Assign To" from the
    Dock) moves *all* its windows, after which the assignment is immediately cleared (the windows stay,
    new ones open wherever the user is). Used **only** when the application has no other
    unselected, non-minimized windows in the queue outside the target workspace ("bystanders") –
    otherwise it would drag along unrelated windows. Such windows move on to step 5.
 4. Read the workspaces of all moved windows: on the target → "arrived", the rest →
-   "left behind". Model: the arrived ones are moved in the queue to the end of the target workspace's
+   "left behind". Model: the arrived ones that were elsewhere before are moved in the queue to the end of the target workspace's
    windows (or before the first window of a later workspace), preserving their relative order.
-5. **Drag** fallback for the ones left behind (`WindowDragMover`): a window held by a simulated mouse
+5. **Drag** fallback for the ones left behind (`WindowDragMover`): the Dock is asked to carry the
+   window along while it changes the desktop (`DockCarry`). If that fails, a window held by a simulated mouse
    by its title bar during a workspace switch travels along with it — this is how macOS natively
    moves a single window. Details of the steps and timings: chapter "Actions", §8.1. Not working on
-   macOS 26: `SLSSpaceSetCompatID` + `SLSSetWindowListWorkspace` (error 1006), nor minimization (the
-   window returns to its former workspace).
+   macOS 26: `SLSSpaceSetCompatID` + `SLSSetWindowListWorkspace` (error 1006).
 6. The first window that arrived becomes selected and focused, which takes the user to the target
    workspace (if step 5 has not taken them there yet).
 7. Bubble: with windows left behind "<Application> stayed where it was[ and K more]" / "It could not be
@@ -3198,7 +3515,7 @@ windows**.
 
 #### 2.9 Pulling a single window to the current workspace (`pullToCurrentSpace`)
 
-Used when gathering windows for a tile layout (0.9 s after going to the target workspace, for
+Used when gathering windows for a tile layout (at most 0.9 s after going to the target workspace, for
 windows that did not arrive). Works only when the system option "when switching to an application,
 switch to a workspace with open windows for the application" (`com.apple.dock workspaces-auto-swoosh`,
 enabled by default) is **disabled**: then activating the application pulls its *focused* window to
@@ -3271,13 +3588,27 @@ At most **20 attempts every 0.1 s** (~2 s). In each attempt (if the token is cur
    the application. If it is not there and attempt ≥ 3 → activate the application and perform a single
    window-cycle press (3.6).
 5. Next attempt.
-After 20 attempts – `finish` without the cursor warp.
+After 20 attempts – give up: `finish` without the cursor warp, and the selection follows the frontmost window.
+
+Every question to the application and every raise runs on a queue of that application's own, never on
+the main thread, and is dropped when a newer request has taken over. A request to switch workspace
+cancels the focus in flight (`WindowFocuser.cancel`), along with a jump to another desktop it had
+started; its later checks would otherwise bring its window back. A dialog that keeps the keyboard
+counts as its main window here, even with a queue entry of its own, so the focus does not fight it.
 
 #### 3.5 Confirmation
 
 **0.25 s** after the preliminary success check again (a late activation from the previous request
 can take the focus away). Still OK → `finish`. Otherwise: log "focus of X was taken back; retrying",
-raise again (or activate) and resume the loop from attempt no. 4.
+raise again (or activate) and resume the loop from attempt no. 4. But when the frontmost application is
+neither the target's, nor the one in front at the request, nor one WindowQueue brought forward in the last
+3 s, the user has gone there (⌘Tab, Spotlight) → give up. Not within 1.5 s of a switch of desktop, where macOS
+brings an application forward by itself. The same goes for the attempts of 3.4 once the target's application has
+been frontmost.
+
+The request also ends without another try when the window is not on display at two looks in a row (one minimized
+or of a hidden application is only waited for), when its application has put a window opened after the request in front, or when the
+user clicks in another application.
 
 `finish`: clears `pendingTargetID` and the cycle budget. If the focus was meant to warp the cursor:
 after **0.15 s**, if the cursor is not inside the window's current frame (the window may have moved,
@@ -3321,20 +3652,28 @@ Contract:
 1. Every mouse movement (global motion monitor) cancels the pending check and schedules a new one after
    `focusFollowsMouseDelay` – i.e. focus happens only once the cursor **stops**
    (passing over a stack of windows does not focus each one along the way).
+   If the selection has changed since the last movement (a shortcut, a click), nothing happens:
+   the later choice wins.
 2. At check time do nothing if: the feature is disabled; "suspended" mode – aiming is in progress,
    the window finder is open, or a workspace jump is on its way (whatever slides under the cursor
    during the animation is not the user's target); any mouse button is pressed; any modifier is pressed.
+   Nor while Spotlight, Raycast or Alfred has the keyboard, as it would close: one of them has a panel
+   (above layer 0, at least 200 × 40) on screen, and names it as its focused window or does not answer.
+   This is asked last, only when a window would be focused, never on each pointer move.
 3. Window under the cursor: go through the on-screen windows from front to back, skipping desktop
    elements and windows with alpha 0; the first one containing the point must have layer 0 – if it is
    anything else (WindowQueue strip, menu bar, Dock, popup) → no window. If a menu is open
    **anywhere** on screen (a window at the level of context/drop-down menus) → no window.
 4. The window must be in the queue, must not belong to WindowQueue and must not be minimized. If it is
    already the selected window and its application is frontmost → nothing.
-5. Select the window (without the bubble) and focus it **without warping the cursor**:
+5. Select the window (without the bubble) and focus it **without warping the cursor**. A focus in flight
+   to another window is called off first; one in flight to this very window is left to finish instead:
    - if `focusFollowsMouseRaises` is disabled and the focus without raising succeeded: after **0.3 s**,
      if the feature is still enabled, the window does *not* have the keyboard, and the cursor is still
      over that window → log "hover focus did not land…; raising it" and a full focus with raising
-     (typing where the cursor is matters more than an untouched stack);
+     (typing where the cursor is matters more than an untouched stack). When the cursor has left it, or
+     something else took over, and the window is still the selected one, the selection goes back to the
+     window that has the keyboard;
    - otherwise – the full `WindowFocuser.focus` (without the workspace number, with the number of the
      application's windows).
 
@@ -3347,11 +3686,16 @@ Before closing (AppDelegate):
 - Determine the successor: if the window is on the current workspace – the nearest window in the
   queue **on the same workspace**; otherwise – the neighbour in the queue. After requesting the close,
   select the successor (without focusing it; the selection must not jump back to the start of the queue).
-- No successor on the current workspace → workspace hold (2.7).
+- No successor on the current workspace → workspace hold (2.7), except on a macOS fullscreen space, which goes
+  with its window.
+- A focus request still being checked for the closed window is cancelled.
+- The successor is brought up once the window is gone (`SuccessorBringUp`), but not when the user has asked for
+  another workspace since (or up to 1.2 s before, unless they are back by now), nor when the window only went into macOS fullscreen.
 - Refreshes after 0.4 s and 1.2 s (the system may move another window onto the emptied workspace).
 
-`WindowCloser.close`:
-1. If the window has an AX element with a close button and its "press" succeeded → done (the window
+`WindowCloser.close` (a window without an accessibility handle, on a workspace not visited yet, is looked up first, so closing it takes the user nowhere; when it is not found, the user is taken to it only if it still exists and they have not gone elsewhere since):
+1. If the window has an AX element that still stands for this window (its id is checked, since native
+   tabs can share an element) with a close button and its "press" succeeded → done (the window
    does not need to be focused or visible).
 2. Otherwise: focus the window (full path 3.2, with the workspace number and the number of the
    application's windows) and retry every **0.12 s**, max. **12 attempts** (~1.4 s): find the window in
@@ -3373,9 +3717,9 @@ Contract:
 - The action is executed on the main thread, asynchronously. Every action invocation first
   cancels the detection of a "tap" of the super modifier alone (intercepting the key means the
   detector does not see what interrupted the tap).
-- **Registration errors** (combination taken by another application/the system) are collected per action
-  and shown in Settings in red: "Could not register: <action titles>. Another app probably
-  owns those shortcuts."
+- **Registration errors** are collected per action and shown in Settings in red: "macOS did not accept
+  the shortcuts of <action titles>. Try others." macOS gives no reason. A combination another
+  application has registered too is no error: both get the key.
 - **Re-registration only when a combination changes.** Every preference change (including ones
   unrelated to shortcuts, e.g. a slider) goes through `apply`, and unregister+register
   leaves a moment without shortcuts – a key pressed at that moment would type a character in the
@@ -3444,10 +3788,18 @@ double-clicking the title, "Fill", built-in tiling), trim it so that it starts n
 the same effect as the reservation, one frame later. Enabled when
 `reserveScreenSpace` **and** `trimWindowsOutsideReservation` (default yes) **and** the strip is not hidden.
 
-1. Every window resize event (not while we are setting it – see 6.) schedules
-   a correction after **0.3 s** (debounce per window; the zoom animation reports several sizes).
-2. Correction: if a mouse button is pressed (the user is dragging an edge) → reschedule.
-   Skip when the window is not standard, when its frame equals the frame of the whole screen (real
+1. Every window resize event (not while we are setting it, see 5.) starts a wait, or starts it over.
+   The window is looked at every 0.1 s, and the correction comes once its frame has been the same for
+   **0.3 s**. A changed frame starts the 0.3 s over even without an event, since the zoom animation
+   reports several sizes. A pressed mouse button (the user is dragging an edge) starts it over too.
+   - A window in native fullscreen, or not yet all the way out of it, is not corrected. It counts as
+     such while none of its spaces is a desktop. It is looked at every 0.25 s and has to be still for
+     0.3 s after it is out.
+   - A window on a desktop that still has the shape of fullscreen beside a notch (the whole width, down
+     to the bottom, starting above the end of the menu bar) has to be still for **2 s**.
+   - The wait gives up **10 s** after the last event. A window left in fullscreen then is waited for
+     again at its next resize, move or focus change.
+2. Correction: skip when the window is not standard, when its frame equals the frame of the whole screen (real
    fullscreen; zoom ends below the menu bar), when the window was set by WindowQueue itself (tiles,
    maximization – frame matching the remembered one ±2 px).
 3. The window's screen = the one containing the window's centre, otherwise the one with the largest
@@ -3457,17 +3809,24 @@ the same effect as the reservation, one frame later. Enabled when
    to the edge and shrink; right/bottom: shrink.
 4. **Zoom reversal:** the application does not know its zoom was trimmed, so zooming again (to exit)
    zooms again. If the window was trimmed, its last known frame is the trimmed one, and
-   another zoom arrived → restore the frame from before the first zoom.
+   another zoom to the same frame as the first (±2 px) arrived → restore the frame from before the first
+   zoom. Any other frame, macOS tiling for one, is trimmed like a first one.
 5. **Setting the frame:** temporarily disable the application's enhanced AX mode (otherwise AppKit
    animates); set the position, then the size; if the result does not match – size, position, size
    (Rectangle's order, for applications that clamp the size to the old position). Then
    checks at **0.15 / 0.35 / 0.7 / 1.2 s** from the start: if the frame drifted (applications
-   animating the zoom, terminals snapping to the character grid) – set it again; if the user
-   holds a mouse button – give up. For 1.2 + 0.5 s the move/resize events of this window are
-   ignored as ours.
+   animating the zoom), set it again, unless it has changed since the last look and so is still
+   moving. If it was not in place at 1.2 s, there is a late check at **2.2 s**, which sets the frame
+   for the last time, moving or not, and one at **3.0 s**, which only verifies. If it is still not in
+   place, give up and forget the trim. In its place and at most 40 px smaller (a terminal keeping to
+   its character grid) it has arrived, and the frame it took is the one remembered as trimmed. If the
+   user holds a mouse button, another change of the same window has been asked for since, or
+   WindowQueue has tiled or filled the window meanwhile – give up. If the window went into fullscreen,
+   go back to the wait in 1. The move/resize events of this window are ignored as ours for 1.2 + 0.5 s,
+   and with late checks until 0.5 s after the next one.
 6. **Remembering the frame** (`windowSettled`, after a move or a focus change): after **0.4 s**
-   of stillness save the frame as "known" (for zoom reversal); intermediate animation frames do not
-   count. A frame different from the trimmed one erases the trim record.
+   of stillness save the frame as "known" (for zoom reversal); intermediate animation frames and
+   frames in native fullscreen do not count. A frame different from the trimmed one erases the trim record.
 Ordinary moves are never corrected.
 
 ### 9. Rectangle integration (`RectangleIntegration`)
@@ -3494,7 +3853,8 @@ macOS permissions:
 - **Accessibility (required)** – every AX call, synthetic keys (⌃N, Cmd+`, Cmd+W),
   global event monitors. At startup a one-time system prompt, then checking every
   **1 s** until granted; only after it is granted do enumeration and the strip start. A button in Settings
-  opens the corresponding System Settings pane.
+  opens the corresponding System Settings pane. Taken away while running → shortcuts and the ⌘Tab
+  capture are released, and come back when access does.
 - **Screen Recording (optional)** – only to know the titles of windows from unvisited
   workspaces (and for the recording/screenshot features). Settings show the state and a button requesting
   access/opening the pane.
@@ -3537,7 +3897,7 @@ Directory: `~/Library/Logs/WindowQueue/`.
 | File | When | Contents |
 |---|---|---|
 | `events.log` | **always** (appended) | lines `[date] message`: startup, permission granted, selections, focuses, verifications, jumps, switches, workspace hold, closes, edge guard, Dock, Rectangle, mover, debug commands; some messages only with diagnostics enabled |
-| `diagnostics.txt` | with diagnostics enabled, overwritten after every refresh | state: AX trust, availability of window numbers and of the workspace API, number of workspaces, current workspace and number, scope, number of windows in the queue/visible; queue list (no., id, workspace, pid, minimized, application — title); window server list (layer 0, ≥ 200×200: id, size, workspace, ordered-in, owner); per application: result/number of AX windows by several methods, number of windows in the server, hidden, focused window, and below it the AX windows (id, role, subrole, title) |
+| `diagnostics.txt` | with diagnostics enabled, overwritten after a refresh, at most every 15 s | state: AX trust, availability of window numbers and of the workspace API, number of workspaces, current workspace and number, scope, number of windows in the queue/visible; queue list (no., id, workspace, pid, minimized, application, title); window server list (layer 0, ≥ 200×200: id, size, workspace, ordered-in, owner); per application: result/number of AX windows by several methods, number of windows in the server, hidden, focused window, and below it the AX windows (id, role, subrole, title) |
 | `state.txt` | `dump` command | time; current workspace and number; workspace order; selection; aiming and anchor; empty slot; auto-sort; frontmost application and its focused window; cursor position; per window: id, workspace number, workspace in the model and in the server, minimized, whether it has an element, pid, application, title |
 
 Enabling: `defaults write com.mpochec.windowqueue diagnostics -bool true`.
@@ -3697,7 +4057,7 @@ Common form elements:
      the fullscreen window, showing the first few icons and their count; when off — each one stays
      in its own row, only dimmed/tinted.
 5. Section **"Strip labels"**
-   - Toggle **"Show window titles under the icons"** (`showWindowLabels`), default on.
+   - Toggle **"Show window titles on the icons"** (`showWindowLabels`), default on.
      Caption: tells apart several windows of the same application; the icon gives up space, the strip does not grow.
 6. Section **"Window titles"** (macOS-specific — the "Screen Recording" permission)
    - Caption only, depending on the permission state: when granted — "window titles are shown for
@@ -3772,9 +4132,9 @@ Layout from the top (with inner padding, no form):
 1. Header row: picker **"Super key"** (width 300 pt) with the items "⌥ Option", "⌃ Control",
    "⌘ Command", "⌃⌥ Control+Option", "⌘⌥ Command+Option" (default Option); on the right a
    **"Reset all"** button.
-2. Caption: "Changing the super key regenerates every shortcut from the defaults."
+2. Caption: "Changing the super key changes it in every shortcut that has it."
 3. If some shortcuts could not be registered — small red text:
-   "Could not register: <comma-separated action titles>. Another app probably owns those shortcuts."
+   "macOS did not accept the shortcuts of <comma-separated action titles>. Try others."
    (Implementation note: in the original the error list is fetched once, when the Settings window is
    created, so it does not refresh on subsequent openings — this is a bug, not intended
    behaviour; a reimplementation should show the current state.)
@@ -3897,7 +4257,7 @@ Shortcuts tab; the order in the internal list of all actions (which breaks ties)
 | 14 | `openLauncher` | Open the launcher | super + R |
 | 15 | `showOverview` | Show Mission Control | super + W |
 | 16 | `toggleInvisibleStrip` | Hide or show the strip (invisible mode) | super + I |
-| 17 | `toggleRecording` | Start or stop recording the screen | super + V |
+| 17 | `toggleRecording` | Start or stop recording the window | super + V |
 | 18 | `screenshotWindow` | Take a picture of the window | super + P |
 | 19–27 | `space1` … `space9` | Switch to workspace 1 … 9 | super + `1` … `9` |
 | 28–36 | `moveToSpace1` … `moveToSpace9` | Move window to workspace 1 … 9 | super + ⇧ + `1` … `9` |
@@ -3940,9 +4300,9 @@ equivalents: Alt, Ctrl, Super/Meta and their pairs). The super key has two roles
    click or scroll, and no global shortcut fired. Returning to "super
    alone" after releasing e.g. Shift in the middle of a combination does not arm the tap.
 
-Changing super in Settings **immediately regenerates all global shortcuts** from the defaults for the
-new super — the user's own assignments are lost (without asking; only a fixed caption
-warns). It does not touch `aimBindings` or `superDoubleTapAction`. The tap detector switches to the new
+Changing super in Settings **moves the shortcuts along at once**: one on its default takes the new super's
+default, and one the user chose has the old super's modifiers replaced by the new one's. A shortcut that
+does not hold the old super, or whose other modifiers overlap the new one, stays as it is. It does not touch `aimBindings` or `superDoubleTapAction`. The tap detector switches to the new
 modifier immediately.
 
 #### Registering global shortcuts
@@ -3957,7 +4317,8 @@ modifier immediately.
   Shortcuts tab (red text, see above). The action then remains unreachable globally
   (it still works in aiming mode, because there keys are recognized from raw events).
 - The recorder **does not detect conflicts** between WindowQueue actions: the same
-  combination can be assigned to two actions; in aiming mode the action earlier in the "#" order wins, and globally
+  combination can be assigned to two actions. An action the user's settings have a shortcut for comes before one that
+  only has its default. In aiming mode the action earlier in the "#" order wins, and globally
   it depends on the system (the second identical shortcut may fail to register and appear on the error
   list). A reimplementation may improve this (a duplicate warning), but it is not required.
 
@@ -3967,18 +4328,19 @@ A 130 × 24 pt field with rounded corners (radius 5), centered text, 12 pt.
 
 - Idle: control background, thin gray border, text = the current shortcut (e.g. `⌥⇧W`) or "Unset"
   when there is none.
-- Click → the field takes the keyboard and starts recording: background in the accent color at 15% opacity,
+- Click, Space with the field focused, or a VoiceOver press → the field takes the keyboard and starts recording: background in the accent color at 15% opacity,
   border and text in the accent color, text "Press keys…".
 - The next key press in recording mode:
-  - **Escape** (with any modifiers) — cancels, shortcut unchanged. Escape therefore cannot be
-    assigned.
-  - A key with at least one modifier (⌘ ⌥ ⌃ ⇧ — Shift alone counts too) — stores the
+  - **Escape** on its own cancels, shortcut unchanged. With modifiers it is recorded as any key.
+  - A key with at least one modifier (⌘ ⌥ ⌃ ⇧) stores the
     combination, ends recording and gives up focus. The change takes effect immediately.
-  - A bare key without a modifier — in the ordinary recorder a **system beep** and
-    recording continues (a bare key cannot be a global shortcut). In the aiming-mode
+  - A bare key without a modifier, or Shift alone with a key that types: in the ordinary recorder a
+    **system beep** and recording continues (it would be taken from every app). Shift with F5 is fine. In the aiming-mode
     recorder a bare key is accepted.
   - Pressing modifiers alone does not store anything (it waits for a non-modifier key).
-- Losing focus (click elsewhere, Tab) ends recording without changes.
+- Losing focus (click elsewhere, Tab, another window) ends recording without changes.
+- While recording, WindowQueue's own global shortcuts and the super key tap are suspended, so a
+  combination already in use can be pressed. ⌘ combinations reach the recorder before the menu.
 
 #### Reset to defaults
 
@@ -3998,7 +4360,7 @@ both would match.
   60 pt), action picker (no label) — a change saves immediately, a remove
   button ("minus in a circle" icon, borderless) — removes immediately.
 - Add row: text "Add a key", a recorder accepting bare keys, an action picker
-  (default "Start or stop recording the screen"; the value of this picker is not saved — after
+  (default "Start or stop recording the window"; the value of this picker is not saved, after
   reopening the window it returns to the default). Recording a key immediately adds (or
   overwrites, if the key is already there) the assignment `code → selected action`. Only the key
   code counts — modifiers held during recording are discarded. After adding, the field returns to "Unset".
@@ -4054,9 +4416,8 @@ press is swallowed):
 - **Tolerant field-by-field reading**: each field is read separately; missing or
   invalid ones (wrong type, unknown enum value) get the default value, and the rest is loaded.
   Thanks to this, adding a new setting never invalidates an old save. Details:
-  - dictionary fields are read as a whole: a single bad entry in `bindings` or `aimBindings` (e.g. an
-    action name that no longer exists) resets the whole dictionary to the default (`bindings` → `{}`, i.e. in practice
-    all shortcuts default for the stored super; `aimBindings` → `{}`);
+  - collections (`bindings`, `aimBindings`, `disabledAnimations`) are read entry by entry: one that
+    cannot be read (e.g. an action name that no longer exists) is dropped and the others stay;
   - a missing entry in `bindings` for a given action → the default shortcut of that action for the current super
     (this is how new actions get shortcuts for existing users);
   - **exception**: `superDoubleTapAction`, when missing/invalid, gets `nil` ("Confirm the aim"), and

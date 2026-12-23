@@ -65,6 +65,14 @@ struct DesktopShortcut: Equatable {
 }
 
 enum SpaceSwitcher {
+    /// Whether a switch that has not happened is still wanted.
+    /// - Parameters:
+    ///   - origin: what was on show when it was asked for.
+    ///   - headed: where the user has set out for since, or that same desktop.
+    static func isWorthRetrying(to target: UInt64, from origin: UInt64?, current: UInt64?, headed: UInt64?) -> Bool {
+        current == origin && headed == target
+    }
+
     /// Goes to a workspace that has no windows to focus, by putting a window of our own there.
     ///
     /// A process may place its *own* windows on any space, and activating an application makes macOS
@@ -95,6 +103,8 @@ enum SpaceSwitcher {
         generation &+= 1
         let token = generation
         heading = (spaceID, Date().addingTimeInterval(headingLifetime))
+        noteTravel()
+        carrierIsUp = true
 
         // The carrier keeps every space it was ever put on — ordering it out does not take it off
         // them — so whatever it is on besides the target goes, not just the desktop in view. The
@@ -119,6 +129,7 @@ enum SpaceSwitcher {
                 Diagnostics.note("space jump: carrier on \(on) at activation, active=\(NSApp.isActive)")
             }
             NSApp.activate(ignoringOtherApps: true)
+            carrierHasKeyboard = true
             panel.makeKeyAndOrderFront(nil)
             // The request above is only a request, and none at all while WindowQueue is already in
             // front — as it is when this jump took over from one that had not stepped back yet.
@@ -128,6 +139,8 @@ enum SpaceSwitcher {
                     guard token == generation else { return }
                     arrived()
                     panel.orderOut(nil)
+                    carrierIsUp = false
+                    carrierHasKeyboard = false
                 }
                 return
             }
@@ -135,10 +148,32 @@ enum SpaceSwitcher {
                 guard token == generation else { return }
                 panel.orderOut(nil)
                 NSApp.deactivate()
+                carrierIsUp = false
+                carrierHasKeyboard = false
             }
         }
         Diagnostics.note("space jump: carrier window to space \(spaceID)")
         return true
+    }
+
+    /// Calls off a jump that is still under way: the user is going somewhere else.
+    static func cancelJump() {
+        guard carrierIsUp else { return }
+        generation &+= 1
+        // Once WindowQueue is active the slide is under way and cannot be stopped, so `destination`
+        // goes on saying where it leads, and a focus made meanwhile takes over from it.
+        if !carrierHasKeyboard { heading = nil }
+        takeCarrierDown()
+    }
+
+    /// A jump that has been taken over skips its own way out, and the carrier would go on holding
+    /// the keyboard on the desktop it was on.
+    private static func takeCarrierDown() {
+        guard carrierIsUp else { return }
+        carrier.orderOut(nil)
+        if carrierHasKeyboard { NSApp.deactivate() }
+        carrierIsUp = false
+        carrierHasKeyboard = false
     }
 
     /// The workspace a jump is on its way to, while it may still be travelling. What is on show can
@@ -154,9 +189,24 @@ enum SpaceSwitcher {
     }
 
     private static var generation: UInt64 = 0
+    /// Whether macOS may still be bringing an app forward by itself on the desktop just arrived at.
+    static func isSettlingIn(sinceTravel: TimeInterval?) -> Bool { sinceTravel.map { $0 < 1.5 } ?? false }
+
+    static var isSettlingIn: Bool {
+        destination != nil || isSettlingIn(sinceTravel: travelledAt.map { ProcessInfo.processInfo.systemUptime - $0 })
+    }
+
+    /// A switch of desktop has begun or ended, whoever asked for it.
+    static func noteTravel() { travelledAt = ProcessInfo.processInfo.systemUptime }
+    private static var travelledAt: TimeInterval?
+
     private static var heading: (space: UInt64, until: Date)?
     /// Long enough for the activation delay and the slide between desktops.
     private static let headingLifetime: TimeInterval = 1.2
+
+    /// Whether a jump has the carrier on screen, and whether it has made WindowQueue the active app.
+    private static var carrierIsUp = false
+    private static var carrierHasKeyboard = false
 
     private static let carrier: NSPanel = {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
@@ -218,6 +268,8 @@ enum SpaceSwitcher {
             // Retires a carrier jump still on its way, which would otherwise pull back to its target.
             generation &+= 1
             heading = (spaceID, Date().addingTimeInterval(headingLifetime))
+            noteTravel()
+            takeCarrierDown()
         }
         Diagnostics.note("space switch: desktop \(index) shortcut\(shortcut.enableForPress ? " (switched on for the press)" : "")")
         return true

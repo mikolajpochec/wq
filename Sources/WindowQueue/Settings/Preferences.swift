@@ -589,6 +589,10 @@ struct Preferences: Codable, Equatable {
         func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
             (try? container.decodeIfPresent(T.self, forKey: key)) .flatMap { $0 } ?? fallback
         }
+        /// Entry by entry, so one this version does not know does not take the others with it.
+        func entries<T: Decodable>(_ key: CodingKeys, _ fallback: [String: T]) -> [String: T] {
+            value(key, [String: Lossy<T>]?.none)?.compactMapValues(\.value) ?? fallback
+        }
         let defaults = Preferences()
         scope = value(.scope, defaults.scope)
         multiMonitorMode = value(.multiMonitorMode, defaults.multiMonitorMode)
@@ -596,7 +600,7 @@ struct Preferences: Codable, Equatable {
         superModifier = value(.superModifier, defaults.superModifier)
         spaceSwitchMethod = value(.spaceSwitchMethod, defaults.spaceSwitchMethod)
         reserveScreenSpace = value(.reserveScreenSpace, defaults.reserveScreenSpace)
-        bindings = value(.bindings, defaults.bindings)
+        bindings = entries(.bindings, defaults.bindings)
         toastEnabled = value(.toastEnabled, defaults.toastEnabled)
         toastDuration = value(.toastDuration, defaults.toastDuration)
         // Older builds stored a plain on/off switch; an explicit "off" carries over as hidden.
@@ -607,8 +611,9 @@ struct Preferences: Codable, Equatable {
         stripSide = value(.stripSide, defaults.stripSide)
         stripAlignment = value(.stripAlignment, defaults.stripAlignment)
         groupStripPlacement = value(.groupStripPlacement, defaults.groupStripPlacement)
-        stripMargin = value(.stripMargin, defaults.stripMargin)
-        iconSize = value(.iconSize, defaults.iconSize)
+        // Wider than Settings offers, for a value set by hand, but nothing that cannot be drawn.
+        stripMargin = min(max(value(.stripMargin, defaults.stripMargin), 0), 400)
+        iconSize = min(max(value(.iconSize, defaults.iconSize), 8), 256)
         showSpaceBadge = value(.showSpaceBadge, defaults.showSpaceBadge)
         autoSortByWorkspace = value(.autoSortByWorkspace, defaults.autoSortByWorkspace)
         stripOpacity = value(.stripOpacity, defaults.stripOpacity)
@@ -638,13 +643,14 @@ struct Preferences: Codable, Equatable {
         invisibleStrip = value(.invisibleStrip, defaults.invisibleStrip)
         peekInvisibleStrip = value(.peekInvisibleStrip, defaults.peekInvisibleStrip)
         stripPeekDelay = value(.stripPeekDelay, defaults.stripPeekDelay)
-        aimBindings = value(.aimBindings, defaults.aimBindings)
+        aimBindings = entries(.aimBindings, defaults.aimBindings)
         flashFocusedWindow = value(.flashFocusedWindow, defaults.flashFocusedWindow)
         flashFocusedWindowDuration = value(.flashFocusedWindowDuration, defaults.flashFocusedWindowDuration)
         flashMonitorOnSwitch = value(.flashMonitorOnSwitch, defaults.flashMonitorOnSwitch)
         instantAiming = value(.instantAiming, defaults.instantAiming)
         animationsEnabled = value(.animationsEnabled, defaults.animationsEnabled)
-        disabledAnimations = value(.disabledAnimations, defaults.disabledAnimations)
+        disabledAnimations = value(.disabledAnimations, [Lossy<AnimationKind>]?.none)
+            .map { Set($0.compactMap(\.value)) } ?? defaults.disabledAnimations
         superDoubleTapAction = (try? container.decodeIfPresent(HotkeyAction.self, forKey: .superDoubleTapAction)) ?? nil
         // Not `defaults`: someone already using WindowQueue is not a new user.
         onboardingCompleted = value(.onboardingCompleted, true)
@@ -656,6 +662,12 @@ struct Preferences: Codable, Equatable {
     }
 
     init() {}
+
+    /// A value that may be one this version cannot read.
+    private struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+    }
 
     private enum LegacyKeys: String, CodingKey {
         case stripEnabled
@@ -714,8 +726,11 @@ struct Preferences: Codable, Equatable {
         }
     }
 
+    /// The system's Reduce Motion setting.
+    static var reducesMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
     func animates(_ kind: AnimationKind) -> Bool {
-        animationsEnabled && !disabledAnimations.contains(kind)
+        animationsEnabled && !disabledAnimations.contains(kind) && !Self.reducesMotion()
     }
 
     /// The animation to use for this part of the interface, or nil when it is switched off.
@@ -731,6 +746,24 @@ struct Preferences: Codable, Equatable {
     /// The scope the queue actually uses: the monitor one needs multi-monitor mode.
     var effectiveScope: QueueScope {
         scope == .monitor && !multiMonitorMode ? .global : scope
+    }
+
+    /// Takes another super key, and the shortcuts with it: the defaults become the new key's, and one
+    /// the user chose keeps its other keys. One without the super key, or that would lose a modifier
+    /// to it, stays as it is.
+    mutating func changeSuper(to modifier: SuperModifier) {
+        let old = superModifier.carbonMask, new = modifier.carbonMask
+        for action in HotkeyAction.allCases {
+            let combo = combo(for: action)
+            guard combo != action.defaultCombo(superMask: old) else {
+                bindings[action.rawValue] = action.defaultCombo(superMask: new)
+                continue
+            }
+            let others = combo.modifiers & ~old
+            guard combo.modifiers & old == old, others & new == 0 else { continue }
+            bindings[action.rawValue] = KeyCombo(keyCode: combo.keyCode, modifiers: others | new)
+        }
+        superModifier = modifier
     }
 
     func combo(for action: HotkeyAction) -> KeyCombo {
@@ -749,7 +782,16 @@ final class PreferencesStore: ObservableObject {
         }
     }
 
+    private let isSaving: Bool
+
+    /// Settings that are read from nowhere and never written down, for tests.
+    init(unsaved prefs: Preferences) {
+        isSaving = false
+        self.prefs = prefs
+    }
+
     init() {
+        isSaving = true
         if let data = UserDefaults.standard.data(forKey: Self.key),
            var decoded = try? JSONDecoder().decode(Preferences.self, from: data) {
             // Once only: a binding put back on one of those keys later on is the user's choice.
@@ -773,7 +815,7 @@ final class PreferencesStore: ObservableObject {
     }
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(prefs) else { return }
+        guard isSaving, let data = try? JSONEncoder().encode(prefs) else { return }
         UserDefaults.standard.set(data, forKey: Self.key)
     }
 
@@ -783,8 +825,7 @@ final class PreferencesStore: ObservableObject {
     }
 
     func setSuperModifier(_ modifier: SuperModifier) {
-        prefs.superModifier = modifier
-        prefs.bindings = Preferences.defaultBindings(superMask: modifier.carbonMask)
+        prefs.changeSuper(to: modifier)
     }
 
     func setCombo(_ combo: KeyCombo, for action: HotkeyAction) {

@@ -14,9 +14,16 @@ final class SearchController {
     private let onAccept: (ManagedWindow) -> Void
 
     private let grabber = KeyboardGrabber()
-    private var state: SearchState?
+    /// Set on the main thread, read on the keyboard's too.
+    private var state: SearchState? {
+        get { stateLock.withLock { lockedState } }
+        set { stateLock.withLock { lockedState = newValue } }
+    }
+    private var lockedState: SearchState?
+    private let stateLock = NSLock()
     private var panel: OverlayPanel?
     private var cancellable: AnyCancellable?
+    private var clickMonitors: [Any] = []
 
     init(model: WindowQueueModel,
          store: PreferencesStore,
@@ -66,9 +73,23 @@ final class SearchController {
 
         dim?.show()
         grabber.begin()
+        // Without the keyboard it has closed already.
+        guard grabber.isActive else { return }
+        // A click on anything but the finder is the user moving on; the keyboard goes with them.
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        clickMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in self?.close() },
+            // The one above sees no clicks on our own strip and panels.
+            NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+                if let self, event.window !== self.panel { self.close() }
+                return event
+            },
+        ].compactMap { $0 }
     }
 
     func close() {
+        clickMonitors.forEach(NSEvent.removeMonitor)
+        clickMonitors = []
         grabber.end()
         dim?.hide()
         cancellable = nil
@@ -99,28 +120,54 @@ final class SearchController {
         }
     }
 
+    enum Press: Equatable {
+        case close, accept, up, down, delete, type
+        /// A shortcut of some app: not text, and nothing the finder does.
+        case ignore
+    }
+
+    /// - Parameter combo: the finder's own shortcut, which closes it again.
+    static func meaning(ofKey keyCode: Int, flags: CGEventFlags, combo: KeyCombo,
+                        isRepeat: Bool = false) -> Press {
+        switch keyCode {
+        case 53: return .close
+        case 36, 76: return .accept
+        case 126: return .up
+        case 125: return .down
+        case 48: return flags.contains(.maskShift) ? .up : .down
+        case 51: return .delete
+        default:
+            // The shortcut that opens it closes it. Option on its own types letters of many languages.
+            // Still held from opening it, it is no second press.
+            if combo.matches(keyCode: keyCode, flags: flags) { return isRepeat ? .ignore : .close }
+            return flags.intersection([.maskCommand, .maskControl]).isEmpty ? .type : .ignore
+        }
+    }
+
     private func handle(_ event: CGEvent) -> Bool {
         guard let state else { return false }
 
-        switch event.keyCode {
-        case 53:                                  // Escape
+        switch Self.meaning(ofKey: event.keyCode, flags: event.flags, combo: store.prefs.combo(for: .search),
+                             isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {
+        case .close:
             DispatchQueue.main.async { [weak self] in self?.close() }
-        case 36, 76:                              // Return, keypad Enter
+        case .accept:
             DispatchQueue.main.async { [weak self] in
-                guard let window = state.highlightedWindow else { return }
+                // Closed by a key just before it, there is nothing to pick from.
+                guard self?.isOpen == true, let window = state.highlightedWindow else { return }
                 self?.accept(window)
             }
-        case 126:                                 // Up
+        case .up:
             DispatchQueue.main.async { state.moveHighlight(by: -1) }
-        case 125:                                 // Down
+        case .down:                               // Tab walks the list too, ⇧Tab back
             DispatchQueue.main.async { state.moveHighlight(by: 1) }
-        case 48:                                  // Tab walks the list too
-            DispatchQueue.main.async { state.moveHighlight(by: 1) }
-        case 51:                                  // Delete
+        case .delete:
             DispatchQueue.main.async {
                 if !state.query.isEmpty { state.query.removeLast() }
             }
-        default:
+        case .ignore:
+            break
+        case .type:
             let typed = event.typedCharacters
             // Control characters would otherwise end up in the query as invisible junk.
             guard !typed.isEmpty, typed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })

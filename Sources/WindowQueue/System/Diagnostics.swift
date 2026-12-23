@@ -21,8 +21,12 @@ enum Diagnostics {
     /// Append-only breadcrumbs, kept separate so a snapshot never overwrites them.
     static var eventsURL: URL { directory.appendingPathComponent("events.log") }
 
+    /// Tests run on made up windows by the thousand, which would push out the log of the real ones.
+    static let isRecording = NSClassFromString("XCTestCase") == nil
+
     /// Always-on breadcrumb so a launch that stalls on permissions leaves a trace.
     static func note(_ message: String) {
+        guard isRecording else { return }
         let line = "[\(Date())] \(message)\n"
         // The file is written on a queue of its own: a note is made from the main thread on every
         // switch, and opening, writing and closing a file there can stall it whenever the disk is
@@ -37,6 +41,11 @@ enum Diagnostics {
     private static func append(_ line: String) {
         let url = eventsURL
         rotateIfLarge(url)
+        // Writing to a file that was deleted meanwhile succeeds, and goes nowhere.
+        if let handle = eventsHandle, !FileManager.default.fileExists(atPath: url.path) {
+            try? handle.close()
+            eventsHandle = nil
+        }
         if eventsHandle == nil {
             if !FileManager.default.fileExists(atPath: url.path) {
                 FileManager.default.createFile(atPath: url.path, contents: nil)
@@ -77,12 +86,16 @@ enum Diagnostics {
     /// every refresh — a Space switch included. They run here instead, one dump at a time.
     private static let dumpQueue = DispatchQueue(label: "WindowQueue.diagnostics", qos: .utility)
     private static var isDumping = false
+    /// A dump asks every app about every window all over again, so not after each refresh.
+    private static let dumpInterval: TimeInterval = 15
+    private static var lastDump = Date.distantPast
 
     /// Call on the main thread: the model is read here, the slow part runs on `dumpQueue`.
     static func dump(model: WindowQueueModel) {
         // A dump still in flight is about to write a snapshot just as fresh.
-        guard !isDumping else { return }
+        guard !isDumping, Date().timeIntervalSince(lastDump) > dumpInterval else { return }
         isDumping = true
+        lastDump = Date()
         var lines: [String] = []
         lines.append("=== WindowQueue diagnostics \(Date()) ===")
         lines.append("AX trusted: \(AXIsProcessTrusted())  window numbers: \(AXPrivate.supportsWindowNumbers)")

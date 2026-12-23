@@ -135,7 +135,7 @@ struct TourView: View {
         return HStack(alignment: .center, spacing: 12) {
             KeyCaps(text: model.superSymbol, done: on)
             VStack(alignment: .leading, spacing: 3) {
-                Text(on ? "Aiming mode is on — esc leaves it" : "First, tap \(model.superSymbol) on its own")
+                Text(on ? "Aiming mode is on, esc leaves it" : "First, tap \(model.superSymbol) on its own")
                     .font(.system(size: 14, weight: .bold))
                 Text("That opens aiming mode. \(text)")
                     .font(.system(size: 12))
@@ -220,8 +220,8 @@ struct TourView: View {
             HStack(spacing: 8) {
                 Circle().fill(model.demoPlaying ? Color.red : Color.green).frame(width: 7, height: 7)
                 Text(model.demoPlaying
-                     ? (model.page == .tips ? "Preview — press its keys to try it yourself" : "Demo — press any shortcut or click to try it yourself")
-                     : "Your turn — the desktop is pretend, your real windows stay put")
+                     ? (model.page == .tips ? "Preview, press its keys to try it yourself" : "Demo, press any shortcut or click to try it yourself")
+                     : "Your turn. The desktop is pretend, your real windows stay put")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -253,7 +253,7 @@ struct TourView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     pageTitle("Welcome to WindowQueue")
                     paragraph("Every window you open joins a **queue**, shown as a strip of icons at the edge of the screen. Go through it from the keyboard, pick several windows at once, tile them, group them.")
-                    paragraph("The next steps each give you a pretend desktop to try one idea on — the keys work there just as they will on your real windows, which stay put.")
+                    paragraph("The next steps each give you a pretend desktop to try one idea on. The keys work there just as they will on your real windows, which stay put.")
                     Divider()
                     Text("PERMISSIONS").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -320,11 +320,11 @@ struct TourView: View {
                 keyRow([model.combo(.cyclePrevious)], "Previous window")
                 keyRow([model.combo(.moveLeft), model.combo(.moveRight)], "Move the window earlier or later in the queue", joiner: "/")
             }
-            callout("cursorarrow.click", "Click an icon to focus its window, or scroll over the strip to run through the queue. Hovering focuses the window under the pointer — you can turn that off in Setup.")
+            callout("cursorarrow.click", "Click an icon to focus its window, or scroll over the strip to run through the queue. Hovering focuses the window under the pointer; you can turn that off in Setup.")
             tasks(taskList)
         case .aiming:
             pageTitle("Aiming mode")
-            enterAiming("The screen dims, the strip grows and an orange aim appears — nothing takes focus until you say so.")
+            enterAiming("The screen dims, the strip grows and an orange aim appears. Nothing takes focus until you say so.")
             VStack(alignment: .leading, spacing: 6) {
                 keyRow(["[", "]"], "Move the aim; arrows work too", joiner: "/")
                 keyRow(["⇧]"], "Aim multiple windows")
@@ -333,12 +333,12 @@ struct TourView: View {
                 keyRow(["↩", superKey], "Focus the aimed window; Space works too")
                 keyRow(["esc"], "Leave, changing nothing")
             }
-            callout("keyboard", "**No \(superKey) needed while aiming:** shortcuts work with their letter alone — \(bareShortcuts).")
+            callout("keyboard", "**No \(superKey) needed while aiming:** shortcuts work with their letter alone, \(bareShortcuts).")
             tasks(taskList)
         case .tiling:
             pageTitle("Tiling")
             enterAiming("Tiling happens there: aim at two or more windows and a menu of layouts appears beside them.")
-            paragraph("A tiled layout follows the queue: move one of its windows along the queue and the layout reflows. Windows with fixed proportions, like the **iOS Simulator**, keep them — the others share the room that's left.")
+            paragraph("A tiled layout follows the queue: move one of its windows along the queue and the layout reflows. Windows with fixed proportions, like the **iOS Simulator**, keep them, and the others share the room that's left.")
             VStack(alignment: .leading, spacing: 6) {
                 keyRow(["⇧]"], "Aim multiple windows")
                 keyRow([model.intoArrow, "↩"], "Open the layouts, then tile", joiner: "then")
@@ -355,12 +355,12 @@ struct TourView: View {
     private var taskList: [(TourEvent, String)] {
         let superKey = model.superSymbol
         switch model.page {
-        case .basics: return [(.cycled, "Go to the next window — \(model.combo(.cycleNext))"), (.moved, "Move a window along the queue — \(model.combo(.moveLeft))"),
+        case .basics: return [(.cycled, "Go to the next window with \(model.combo(.cycleNext))"), (.moved, "Move a window along the queue with \(model.combo(.moveLeft))"),
                    (.clicked, "Click an icon in the strip")]
         case .aiming: return [(.aimed, "Tap \(superKey) on its own to enter aiming mode"), (.aimedThree, "Aim three windows with ⇧]"),
                    (.confirmed, "Focus one with ↩ or another \(superKey) tap")]
         case .tiling: return [(.aimed, "Tap \(superKey) on its own to enter aiming mode"),
-                   (.tiled, "Tile windows — ⇧], then \(model.intoArrow) and ↩"), (.reorderedTiles, "Reorder the tiles — aim, then \(superKey)["),
+                   (.tiled, "Tile windows with ⇧], then \(model.intoArrow) and ↩"), (.reorderedTiles, "Aim, then reorder the tiles with \(superKey)["),
                    (.secondLayout, "Try a second layout")]
         default: return []
         }
@@ -372,10 +372,10 @@ struct TourView: View {
         return VStack(spacing: 6) {
             Label("Your turn", systemImage: "hand.point.up.left.fill")
                 .font(.system(size: 15, weight: .bold))
-            Text("This desktop is yours to try — it follows your keys and clicks.")
+            Text("This desktop is yours to try. It follows your keys and clicks.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             if let next {
-                Text(.init("Try: **\(next)**")).font(.system(size: 12)).padding(.top, 2)
+                (Text("Try: ") + Text(verbatim: next).bold()).font(.system(size: 12)).padding(.top, 2)
             }
         }
         .multilineTextAlignment(.center)
@@ -479,8 +479,8 @@ struct TourView: View {
             }
             .frame(width: 330)
             VStack(spacing: 8) {
-                SimDesktopView(sim: sim, prefs: store.prefs)
-                Text("Preview — the strip follows your choices")
+                SimDesktopView(sim: sim, prefs: store.prefs, showsStripSetting: true)
+                Text("Preview, the strip follows your choices")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
@@ -649,7 +649,7 @@ final class TourWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("unsupported") }
 
     func present() {
-        if window?.isVisible != true { model.show(.welcome) }
+        if window?.isVisible != true { model.start() }
         showWindow(nil)
         if let window { OwnWindows.present(window) }
     }

@@ -21,17 +21,21 @@ struct StripView: View {
     /// Called with the window being held and how far it has been dragged, and with nil when the
     /// hold ends, so the popup can stay up and follow the icon.
     var onHold: (ManagedWindow?, CGFloat) -> Void
+    /// A tile of several windows is being dragged, given as its first window and how far, or with nil
+    /// when that ends.
+    var onBlockDrag: (ManagedWindow?, CGFloat) -> Void = { _, _ in }
     /// The window being dragged and the queue position it would land in, or nil once it is dropped.
     var onDragTarget: (ManagedWindow?, Int) -> Void = { _, _ in }
     /// The current-workspace badge was clicked.
     var onBadgeTap: () -> Void = {}
+    /// Told the order the windows are drawn in, whenever it changes. For tests.
+    var onDraw: (([CGWindowID]) -> Void)?
 
-    /// Drags are measured in this space rather than against a row, because a row moves while it is
-    /// being dragged and a translation measured against a moving view lags behind the cursor.
-    private static let dragSpace = "WindowQueueStrip"
 
     @State private var draggingID: CGWindowID?
     @State private var dragOriginIndex = 0
+    /// The fullscreen tile was folded when the drag began, and unfolds for it.
+    @State private var dragUnfolds = false
     @State private var dragTargetIndex = 0
     @State private var dragTranslation: CGFloat = 0
     /// Where the dragged icon started, captured once: headers come and go as the preview reorders,
@@ -45,6 +49,17 @@ struct StripView: View {
     @State private var draggingGroupID: Int?
     /// The pointer has actually travelled: a press on its own is a click, not a drag.
     @State private var dragMoved = false
+    /// A press is under way, or its drop is still settling.
+    @State private var isPressed = false
+    @State private var pressedAt: CGFloat = 0
+    /// Counts presses, so that a drop still settling does not end the next one.
+    @State private var press = 0
+    @State private var isSettling = false
+    /// Where the strip starts in its panel, which changes when a row comes or goes under a press.
+    @State private var stripStart: CGFloat = 0
+    /// How much larger the strip is drawn than its layout. Read off the screen as well, since it grows
+    /// for aiming on a spring and a click can land halfway.
+    @State private var drawnScale: CGFloat = 1
     /// Ties the empty-workspace marker to the window that fills it, so the window grows out of it.
     @Namespace private var slotNamespace
 
@@ -68,7 +83,10 @@ struct StripView: View {
             // the start or the end, the strip lines up with the windows beside it.
             .padding(side.isVertical ? .top : .leading, prefs.stripAlignment == .start ? 0 : prefs.stripMargin)
             .padding(side.isVertical ? .bottom : .trailing, prefs.stripAlignment == .end ? 0 : prefs.stripMargin)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: Self.placement(of: prefs))
+            // The minimum keeps the frame at the panel's size when the strip is longer: without it
+            // the frame grows with the strip, and both ends hang off the screen at any alignment.
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity,
+                   alignment: Self.placement(of: prefs))
             // A group's strip stands in its place while the user is inside the group.
             .opacity(screen.isReplacedByGroup ? 0 : 1)
             .allowsHitTesting(!screen.isReplacedByGroup)
@@ -159,6 +177,7 @@ struct StripView: View {
             }
         }
         .animation(prefs.animation(.stripLayout, StripMetrics.layoutAnimation), value: previewLayout.elements.map(\.id))
+        .onChange(of: onDraw == nil ? [] : orderedWindows.map(\.id)) { _, order in onDraw?(order) }
         .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.11)), value: model.selectedID)
         .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.14)), value: model.maximizedID)
         .animation(prefs.animation(.stripLayout, StripMetrics.layoutAnimation), value: collapsedIDs)
@@ -176,24 +195,34 @@ struct StripView: View {
         .animation(prefs.animation(.groupStrip, .easeOut(duration: 0.13)), value: model.openGroupID)
         .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.14)), value: screen.isActive)
         .overlay(alignment: side.isVertical ? .top : .leading) { floatingRow }
-        .coordinateSpace(name: Self.dragSpace)
+        .background {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .global)
+                let length = side.isVertical ? proxy.size.height : proxy.size.width
+                let drawn = side.isVertical ? frame.height : frame.width
+                Color.clear
+                    .onChange(of: side.isVertical ? frame.minY : frame.minX, initial: true) { _, start in stripStart = start }
+                    .onChange(of: length > 0 ? drawn / length : 1, initial: true) { _, scale in drawnScale = max(scale, 0.01) }
+            }
+        }
         // One gesture for the whole strip: a per-row recogniser would be destroyed the moment its
         // row moves, cancelling the drag halfway through.
         .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.dragSpace))
+            // Measured in the panel, which stays put. The strip itself can move under a resting pointer,
+            // and that is no drag.
+            DragGesture(minimumDistance: 0, coordinateSpace: .global)
                 .onChanged { value in
                     let start = side.isVertical ? value.startLocation.y : value.startLocation.x
                     let now = side.isVertical ? value.location.y : value.location.x
-                    dragChanged(start: start, offset: now - start)
+                    dragChanged(start: start, now: now)
                 }
                 .onEnded { value in
                     let start = side.isVertical ? value.startLocation.y : value.startLocation.x
                     let now = side.isVertical ? value.location.y : value.location.x
-                    dragEnded(offset: now - start)
+                    dragEnded(start: start, now: now)
                 }
         )
-        // Applied last so the background and border grow with the icons, and outside the named
-        // coordinate space so drag positions keep arriving in unscaled units. Growth is anchored to
+        // Applied last so the background and border grow with the icons. Growth is anchored to
         // the screen edge, so the strip expands inwards instead of off the side of its panel.
         // Invisible mode: the strip is a page hinged on the screen edge, flat against it until
         // aiming opens it. The perspective is what makes it read as opening rather than squashing.
@@ -244,7 +273,7 @@ struct StripView: View {
         guard prefs.focusMaximizedWindow, prefs.collapseCoveredWindows, model.maximizedID != nil,
               draggingID == nil || draggingStack || !dragMoved
         else { return [] }
-        var ids = Set(visibleWindows.filter { model.isCovered($0) }.map(\.id))
+        var ids = Set(visibleWindows.filter { model.isCovered($0) && model.group(of: $0.id) == nil }.map(\.id))
         // The maximized window goes in the tile too, at the front: one entry on the strip holds the
         // window on top and the windows under it, rather than two entries tied together by a shape.
         guard !ids.isEmpty, let maximized = model.maximizedID else { return [] }
@@ -266,15 +295,16 @@ struct StripView: View {
 
         if let moving = draggingBlockIDs {
             let block = windows.filter { moving.contains($0.id) }
-            let destination = blockDestination(of: moving, in: windows)
+            let destination = blockDestination(of: moving)
             windows.removeAll { moving.contains($0.id) }
             windows.insert(contentsOf: block, at: min(destination, windows.count))
             return windows
         }
 
         guard let origin = windows.firstIndex(where: { $0.id == draggingID }) else { return windows }
+        let target = model.onMonitor(screen.monitorID) { model.dropPlace(of: draggingID, at: dragTargetIndex) }
         let window = windows.remove(at: origin)
-        windows.insert(window, at: min(max(dragTargetIndex, 0), windows.count))
+        windows.insert(window, at: min(max(target, 0), windows.count))
         return windows
     }
 
@@ -290,10 +320,8 @@ struct StripView: View {
     /// Where a block lands among the windows left once it is taken out: in front of the window it
     /// is dropped on when carried up the strip, behind it when carried down — as a single window
     /// lands — so the far end can be reached either way.
-    private func blockDestination(of moving: Set<CGWindowID>, in windows: [ManagedWindow]) -> Int {
-        let ahead = windows.prefix(dragTargetIndex).count { moving.contains($0.id) }
-        let past = dragTargetIndex > dragOriginIndex ? 1 : 0
-        return max(dragTargetIndex - ahead + past, 0)
+    private func blockDestination(of moving: Set<CGWindowID>) -> Int {
+        model.onMonitor(screen.monitorID) { model.blockPlace(of: moving, at: dragTargetIndex, from: dragOriginIndex) }
     }
 
     private var draggedWindow: ManagedWindow? {
@@ -374,6 +402,10 @@ struct StripView: View {
             // strip as the icons do from its sides.
             .padding(4)
             .help(screen.monitorIndex.map { "Current workspace (monitor \($0))" } ?? "Current workspace")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Workspace \(screen.spaceIndex.map(String.init) ?? "unknown")")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { onBadgeTap() }
     }
 
     /// Several windows are aimed at, which the strip shows as runs rather than a single cursor.
@@ -457,6 +489,10 @@ struct StripView: View {
         .tintGlow(holdsSelection ? nil : tint, prefs: prefs)
         .contentShape(Rectangle())
         .help("Group of \(windows.count) windows")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Group \(id), \(windows.count) windows")
+        .accessibilityAddTraits(holdsSelection ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { if let first = windows.first { onSelect(first) } }
     }
 
     /// Marks a window still held in a layout. Any resize or move of it frees the whole group, so
@@ -515,7 +551,8 @@ struct StripView: View {
     /// A window the maximized one is covering and which is still drawn as its own row: only when
     /// the windows are not being collapsed into the stack tile.
     private func isCovered(_ window: ManagedWindow) -> Bool {
-        prefs.focusMaximizedWindow && collapsedIDs.isEmpty && model.isCovered(window)
+        // The quick question first: which windows are collapsed takes a look at all of them.
+        prefs.focusMaximizedWindow && model.isCovered(window) && collapsedIDs.isEmpty
     }
 
     /// The covered windows as one tile: the first few icons cascading behind each other, fading as
@@ -525,7 +562,10 @@ struct StripView: View {
         // away behind it in queue order.
         let ordered = windows.filter { $0.id == model.maximizedID } + windows.filter { $0.id != model.maximizedID }
         let covered = max(ordered.count - 1, 0)
-        let selected = ordered.contains { $0.id == model.selectedID }
+        // The aim can be on the fullscreen window, which this tile is all there is to see of.
+        let aimed = !isAimingRun && ordered.contains { $0.id == model.aimingID }
+        let selected = !aimed && !isAimingRun && ordered.contains { $0.id == model.selectedID }
+        let highlight: Color? = aimed ? .orange : selected ? .accentColor : nil
         let peek = Array(ordered.prefix(StripMetrics.stackPeek))
         let step = StripMetrics.stackStep
         let size = prefs.iconSize
@@ -555,11 +595,11 @@ struct StripView: View {
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: StripMetrics.rowCorner(prefs: prefs), style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.28) : .clear)
+                .fill(highlight?.opacity(0.28) ?? .clear)
         )
         .overlay(
             RoundedRectangle(cornerRadius: StripMetrics.rowCorner(prefs: prefs), style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.5)
+                .strokeBorder(highlight ?? .clear, lineWidth: aimed ? 2.5 : 1.5)
         )
         // A fullscreen window in a layout cascades only its layout mates, and the tile still says
         // it is that layout.
@@ -568,9 +608,13 @@ struct StripView: View {
                 tiledMark(group)
             }
         }
-        .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.11)), value: selected)
+        .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.11)), value: highlight)
         .contentShape(Rectangle())
         .help("\(covered) window\(covered == 1 ? "" : "s") behind the maximized one")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(ordered.first?.displayTitle ?? ""), \(covered) window\(covered == 1 ? "" : "s") behind it")
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { if let front = ordered.first { onSelect(front) } }
     }
 
     private func hiddenCountBadge(_ count: Int) -> some View {
@@ -624,6 +668,11 @@ struct StripView: View {
         }
         .contentShape(Rectangle())
         .help(window.displayTitle)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(window.displayTitle)
+        .accessibilityAddTraits(window.id == model.selectedID ? [.isButton, .isSelected] : .isButton)
+        // The strip's one gesture is for the pointer.
+        .accessibilityAction { onSelect(window) }
     }
 
     /// The icon, and under it a line of the window's title when labels are on. The pair is drawn
@@ -646,9 +695,23 @@ struct StripView: View {
 
     // MARK: - Dragging
 
-    private func dragChanged(start: CGFloat, offset: CGFloat) {
+    private func beginPress(at start: CGFloat) {
+        // One cut off without its end, by a strip that went away under it, is over as well.
+        if isSettling || isPressed && start != pressedAt { endDrag() }
+        guard !isPressed else { return }
+        isPressed = true
+        pressedAt = start
+        press += 1
+        dragStart = (start - stripStart) / drawnScale
+    }
+
+    private func dragChanged(start pressed: CGFloat, now: CGFloat) {
+        beginPress(at: pressed)
         let layout = committedLayout
-        dragStart = start
+        let start = dragStart
+        // In the strip, for where the icon is and what it is over.
+        let offset = (now - stripStart) / drawnScale - start
+        let travel = (now - pressed) / drawnScale
 
         if draggingID == nil {
             guard let origin = layout.windowIndex(atOffsetFromTop: start),
@@ -658,6 +721,7 @@ struct StripView: View {
             // So does taking hold of a group's tile.
             draggingStack = layout.isHiddenStack(atOffsetFromTop: start)
             draggingGroupID = draggingStack ? nil : layout.group(atOffsetFromTop: start)
+            dragUnfolds = !draggingStack && !collapsedIDs.isEmpty
             draggingID = visibleWindows[origin].id
             dragOriginIndex = origin
             dragTargetIndex = origin
@@ -665,23 +729,37 @@ struct StripView: View {
             if draggingBlockIDs == nil { onHold(visibleWindows[origin], 0) }
         }
         dragTranslation = offset
-        if abs(offset) >= Self.dragThreshold { dragMoved = true }
+        if abs(travel) >= Self.dragThreshold { dragMoved = true }
 
-        guard let target = layout.nearestWindowIndex(toOffsetFromTop: start + offset) else { return }
-        dragTargetIndex = target
+        if draggingBlockIDs != nil, dragMoved { onBlockDrag(draggedWindow, travel) }
+
+        guard let target = aim(at: offset, travel: travel) else { return }
         if draggingBlockIDs == nil, let window = draggedWindow {
             // The window is still reported while it is carried — the strip needs to know a drag is
             // under way — and the popup is dropped separately, by the controller.
-            onHold(window, offset)
+            onHold(window, travel)
             // Where a window would land is worth showing once the icon is actually being carried;
             // a press that has not moved is a click, and a cell lighting up under it is noise.
             onDragTarget(dragMoved ? window : nil, target)
         }
     }
 
-    private func dragEnded(offset: CGFloat) {
+    /// Works out where the drag would drop now. Windows can have come and gone since it began.
+    @discardableResult
+    private func aim(at offset: CGFloat, travel: CGFloat) -> Int? {
+        if let current = visibleWindows.firstIndex(where: { $0.id == draggingID }) { dragOriginIndex = current }
+        guard let target = committedLayout.dropIndex(start: dragStart, offset: offset, travel: travel, origin: dragOriginIndex,
+                                                     hasUnfolded: dragUnfolds && dragMoved, hasMoved: dragMoved) else { return nil }
+        dragTargetIndex = target
+        return target
+    }
+
+    private func dragEnded(start: CGFloat, now: CGFloat) {
+        beginPress(at: start)
+        let travel = (now - start) / drawnScale
+        if draggingID != nil { aim(at: (now - stripStart) / drawnScale - dragStart, travel: travel) }
         if let moving = draggingBlockIDs {
-            if abs(offset) < Self.dragThreshold, dragTargetIndex == dragOriginIndex {
+            if abs(travel) < Self.dragThreshold, dragTargetIndex == dragOriginIndex {
                 // A click on the collapsed tile is a click on the card on top of it: the maximized
                 // window, which is the one the tile shows and the one the user can actually see. A
                 // click on a group's tile steps into the group at its first window.
@@ -694,36 +772,30 @@ struct StripView: View {
             let visible = visibleWindows
             let ids = visible.filter { moving.contains($0.id) }.map(\.id)
             model.onMonitor(screen.monitorID) {
-                model.move(ids: ids, toVisiblePosition: blockDestination(of: moving, in: visible))
+                model.move(ids: ids, toVisiblePosition: blockDestination(of: moving))
             }
             endDrag()
             return
         }
         guard let window = draggedWindow else {
             // A click on the badge is a click on the workspace itself, which opens aiming mode.
-            if abs(offset) < Self.dragThreshold, committedLayout.isBadge(atOffsetFromTop: dragStart) {
+            if abs(travel) < Self.dragThreshold, committedLayout.isBadge(atOffsetFromTop: dragStart) {
                 onBadgeTap()
             }
             endDrag()
             return
         }
 
-        if abs(offset) < Self.dragThreshold, dragTargetIndex == dragOriginIndex {
+        if abs(travel) < Self.dragThreshold, dragTargetIndex == dragOriginIndex {
             onSelect(window)
             endDrag()
             return
         }
 
-        // Dropped on a group, the window goes beside the group — past all of it when carried down
-        // the strip — never between its windows.
-        var target = dragTargetIndex
-        let visible = visibleWindows
-        if visible.indices.contains(target),
-           model.group(of: window.id)?.id != model.group(of: visible[target].id)?.id,
-           let span = model.onMonitor(screen.monitorID, { model.groupSpan(of: visible[target].id) }) {
-            target = target > dragOriginIndex ? span.upperBound : span.lowerBound
-        }
+        let target = model.onMonitor(screen.monitorID) { model.dropPlace(of: window.id, at: dragTargetIndex) }
         model.onMonitor(screen.monitorID) { model.move(id: window.id, toVisiblePosition: target) }
+        // The place in the queue as it is now, or the preview would work it out from the old one again.
+        dragTargetIndex = target
 
         // Let the floating icon travel from the cursor to the slot it was dropped on, then hand
         // over to the row underneath, which has been holding that place all along. The destination
@@ -732,8 +804,10 @@ struct StripView: View {
         withAnimation(prefs.animation(.stripLayout, Self.settleAnimation)) {
             dragTranslation = destination - dragOriginTop
         }
+        isSettling = true
+        let settling = press
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDuration) {
-            endDrag()
+            if isSettling, press == settling { endDrag() }
         }
     }
 
@@ -744,11 +818,14 @@ struct StripView: View {
     private static let settleDuration: TimeInterval = 0.16
 
     private func endDrag() {
+        isPressed = false
+        isSettling = false
         onDragTarget(nil, 0)
         draggingID = nil
         draggingStack = false
         draggingGroupID = nil
         dragMoved = false
+        dragUnfolds = false
         dragTranslation = 0
         dragOriginTop = 0
         onHold(nil, 0)
@@ -883,6 +960,8 @@ enum WindowLabel {
         let title = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return window.appName }
         // Titles often start with a marker or a bullet the app draws itself; it says nothing here.
-        return String(title.drop { !$0.isLetter && !$0.isNumber })
+        // Signs a name can begin with stay: "(3) Inbox", ".zshrc", "~/notes".
+        let text = title.drop { !$0.isLetter && !$0.isNumber && !"([{<.~/#@$€£\"'“„«".contains($0) }
+        return text.isEmpty ? title : String(text)
     }
 }

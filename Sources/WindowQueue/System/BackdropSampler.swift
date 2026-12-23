@@ -10,19 +10,23 @@ import ScreenCaptureKit
 final class BackdropSampler {
     private var shareableContent: SCShareableContent?
     private var contentFetchedAt = Date.distantPast
+    /// Desktop pictures of the displays there are; only touched on `wallpaperQueue`.
     private var wallpapers: [URL: CGImage] = [:]
+    /// Decoding a picture takes 50 to 150 ms.
+    private let wallpaperQueue = DispatchQueue(label: "WindowQueue.wallpaper", qos: .utility)
 
     /// Calls back on the main queue with a relative luminance from 0 (black) to 1 (white), or nil
     /// when nothing could be read.
     func luminance(behind rect: NSRect, on screen: NSScreen, completion: @escaping (CGFloat?) -> Void) {
-        if CGPreflightScreenCaptureAccess() {
+        if ScreenRecordingAccess.wasGranted {
             captureLuminance(behind: rect, on: screen) { [weak self] value in
                 DispatchQueue.main.async {
-                    completion(value ?? self?.wallpaperLuminance(behind: rect, on: screen))
+                    if let value { return completion(value) }
+                    self?.wallpaperLuminance(behind: rect, on: screen, completion: completion)
                 }
             }
         } else {
-            completion(wallpaperLuminance(behind: rect, on: screen))
+            wallpaperLuminance(behind: rect, on: screen, completion: completion)
         }
     }
 
@@ -72,13 +76,21 @@ final class BackdropSampler {
 
     // MARK: - Desktop picture
 
-    private func wallpaperLuminance(behind rect: NSRect, on screen: NSScreen) -> CGFloat? {
-        guard let url = NSWorkspace.shared.desktopImageURL(for: screen),
-              let image = wallpaper(at: url)
-        else { return nil }
-
-        // The desktop picture fills the screen, cropped to keep its aspect ratio.
+    private func wallpaperLuminance(behind rect: NSRect, on screen: NSScreen,
+                                    completion: @escaping (CGFloat?) -> Void) {
+        guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return completion(nil) }
+        let current = Set(NSScreen.screens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) })
         let frame = screen.frame
+        wallpaperQueue.async { [weak self] in
+            guard let self else { return }
+            self.wallpapers = self.wallpapers.filter { current.contains($0.key) }
+            let value = self.wallpaper(at: url).flatMap { Self.luminance(of: $0, behind: rect, onScreen: frame) }
+            DispatchQueue.main.async { completion(value) }
+        }
+    }
+
+    private static func luminance(of image: CGImage, behind rect: NSRect, onScreen frame: NSRect) -> CGFloat? {
+        // The desktop picture fills the screen, cropped to keep its aspect ratio.
         let imageSize = CGSize(width: image.width, height: image.height)
         let scale = max(imageSize.width / frame.width, imageSize.height / frame.height)
         let shown = CGSize(width: frame.width * scale, height: frame.height * scale)
@@ -88,7 +100,7 @@ final class BackdropSampler {
                           width: rect.width * scale, height: rect.height * scale)
             .intersection(CGRect(origin: .zero, size: imageSize))
         guard !crop.isNull, let region = image.cropping(to: crop) else { return nil }
-        return Self.averageLuminance(of: region)
+        return averageLuminance(of: region)
     }
 
     private func wallpaper(at url: URL) -> CGImage? {
@@ -100,7 +112,7 @@ final class BackdropSampler {
                   kCGImageSourceThumbnailMaxPixelSize: 1024,
               ] as CFDictionary)
         else { return nil }
-        wallpapers = [url: image]
+        wallpapers[url] = image
         return image
     }
 

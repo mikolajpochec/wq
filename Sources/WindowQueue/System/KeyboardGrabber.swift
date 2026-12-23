@@ -20,6 +20,10 @@ final class KeyboardGrabber {
     /// Return true to swallow the key press, false to let it through. Called on the tap thread,
     /// or on the main thread for a key read as a hot key under secure input.
     var onKeyDown: ((CGEvent) -> Bool)?
+    /// Called on the main thread for every key press a grab swallows. Nothing else sees those, and super
+    /// held with one of them is no tap of super.
+    static var onSwallow: ((_ pressedAt: Date) -> Void)?
+
     /// The tap could not be created, or nothing happened for a long time.
     var onDismiss: (() -> Void)?
 
@@ -32,7 +36,13 @@ final class KeyboardGrabber {
     /// swallow every key, since a hot key cannot be let through to the app in front.
     var worksUnderSecureInput = false
 
-    private var tap: CFMachPort?
+    /// Set on the main thread, read on the tap's too.
+    private var tap: CFMachPort? {
+        get { tapLock.withLock { lockedTap } }
+        set { tapLock.withLock { lockedTap = newValue } }
+    }
+    private var lockedTap: CFMachPort?
+    private let tapLock = NSLock()
     private var source: CFRunLoopSource?
     private var idleTimer: Timer?
     private var secureInputTimer: Timer?
@@ -113,13 +123,14 @@ final class KeyboardGrabber {
         }
     }
 
-    private func handleHotKey(_ code: UInt32, _ modifiers: UInt32) {
+    func handleHotKey(_ code: UInt32, _ modifiers: UInt32) {
         guard isActive else { return }
         let characters = SecureInputKeys.characters(keyCode: code, carbonModifiers: modifiers)
         guard let event = SecureInputKeys.keyDownEvent(keyCode: code, carbonModifiers: modifiers,
                                                       characters: characters)
         else { return }
         restartIdleTimer()
+        Self.onSwallow?(Date())
         _ = onKeyDown?(event)
     }
 
@@ -131,7 +142,7 @@ final class KeyboardGrabber {
         }
     }
 
-    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         // The system disables a tap that takes too long or that the user interrupted; re-arming it
         // is the documented recovery.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -146,6 +157,10 @@ final class KeyboardGrabber {
             self.restartIdleTimer()
         }
         let swallow = onKeyDown?(event) ?? false
+        if swallow {
+            let pressedAt = Date()
+            DispatchQueue.main.async { Self.onSwallow?(pressedAt) }
+        }
         return swallow ? nil : Unmanaged.passUnretained(event)
     }
 }

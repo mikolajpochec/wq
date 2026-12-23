@@ -52,6 +52,13 @@ final class MultiMonitorSim {
     var launchTarget: (display: CGDirectDisplayID, at: Date)?
     var clock = Date(timeIntervalSince1970: 1_000_000)
 
+    /// Focus takes a moment to land, and the model learns of it only from the next poll, as in the app.
+    /// Off, everything lands and is read at once.
+    var lags = false
+    /// `WindowFocuser.pendingTargetID`.
+    var pendingFocus: CGWindowID?
+    var hold = MonitorHold()
+
     // What the user saw.
     var toasts: [String] = []
     var flashes: [CGDirectDisplayID] = []
@@ -128,6 +135,12 @@ final class MultiMonitorSim {
     /// Focusing a window: it comes to the front, takes the keyboard, and its screen becomes the main one.
     func focus(_ id: CGWindowID) {
         guard windows[id] != nil else { return }
+        guard !lags else {
+            model.select(id: id, announce: false)
+            pendingFocus = id
+            goTo(monitor: model.selectedWindow.flatMap(model.monitorID(of:)), for: .focus(id))
+            return
+        }
         keyWindow = id
         zOrder.removeAll { $0 == id }
         zOrder.insert(id, at: 0)
@@ -248,10 +261,7 @@ final class MultiMonitorSim {
         if model.monitors != monitors { model.monitors = monitors }
         let order = ordered.flatMap(\.spaces)
         if model.spaceOrder != order { model.spaceOrder = order }
-        let main = mainDisplay
-        if model.currentMonitorID != main { model.currentMonitorID = main }
-        let shown = screens.first { $0.id == main }?.shown
-        if model.currentSpaceID != shown { model.currentSpaceID = shown }
+        readSpaceState()
         model.reconcile(with: windows.values.sorted { $0.id < $1.id }.map { window in
             ManagedWindow(id: window.id, element: nil, pid: window.pid, appName: window.app, bundleID: nil,
                           title: window.app, isMinimized: window.minimized, spaceID: window.space,
@@ -259,11 +269,65 @@ final class MultiMonitorSim {
         })
     }
 
+    /// `WindowEnumerator.refreshSpaceState`.
+    func readSpaceState() {
+        apply(hold.monitor(main: mainDisplay, steeringTo: pendingFocus, isAiming: model.aimingID != nil, now: clock))
+    }
+
+    private func apply(_ monitor: CGDirectDisplayID?) {
+        let shown = screens.first { $0.id == monitor }?.shown
+        model.changeView {
+            if model.currentMonitorID != monitor { model.currentMonitorID = monitor }
+            if model.currentSpaceID != shown { model.currentSpaceID = shown }
+        }
+    }
+
+    /// `WindowEnumerator.goTo`.
+    func goTo(monitor: CGDirectDisplayID?, for reason: MonitorHold.Reason) {
+        guard model.monitors.count > 1, let monitor else { return }
+        hold.go(to: monitor, for: reason, main: mainDisplay, now: clock)
+        guard monitor != model.currentMonitorID else { return }
+        let selected = model.selectedID
+        apply(monitor)
+        if model.selectedID == nil, let selected { model.select(id: selected, announce: false) }
+    }
+
+    /// The poll, `seconds` later.
+    func poll(after seconds: TimeInterval = 0.4) {
+        clock += seconds
+        refresh()
+    }
+
+    /// The focus under way arrives. The window has the keyboard and its screen is the main one.
+    func land() {
+        guard let id = pendingFocus else { return }
+        keyWindow = id
+        zOrder.removeAll { $0 == id }
+        zOrder.insert(id, at: 0)
+        pendingFocus = nil
+    }
+
+    /// The user clicks another monitor's bare desktop. That one is the main screen, with no key window.
+    func clickDesktop(of display: CGDirectDisplayID) {
+        pendingFocus = nil
+        hold.end()
+        keyWindow = nil
+        let frame = screens.first { $0.id == display }!.frame
+        pointer = CGPoint(x: frame.midX, y: frame.midY)
+    }
+
+    private func settle() {
+        if !lags { refresh() }
+    }
+
     // MARK: - Actions (AppDelegate, step for step)
 
     /// `AppDelegate.workedOnDisplay`.
     func workedOnDisplay() -> CGDirectDisplayID? {
-        if let pointed = pointerOnlyMonitor, pointed.selectedID == model.selectedID { return pointed.display }
+        if let pointed = MonitorPlanner.pointed(pointerOnlyMonitor, selectedID: model.selectedID,
+                                                pointerOn: screens.first { $0.frame.contains(pointer) }?.id) {
+            return pointed
+        }
         return model.selectedWindow.flatMap(model.monitorID(of:)) ?? mainDisplay
     }
 
@@ -289,11 +353,12 @@ final class MultiMonitorSim {
             }
             if displays[target].id != displays[lead].id { markMonitor(displays[target].id) }
             let first = moves[0].id
+            model.noteMoved(moves.map(\.id), toMonitor: displays[target].id)
             model.select(id: first, announce: false)
             focus(first)
             toasts.append("Moved to monitor \(target + 1)")
         }
-        refresh()
+        settle()
     }
 
     /// `AppDelegate.relocate`.
@@ -334,8 +399,64 @@ final class MultiMonitorSim {
             // Only the pointer moves: the key window, and so `NSScreen.main`, stay where they were.
             pointer = CGPoint(x: point.x, y: primaryHeight - point.y)
             pointerOnlyMonitor = (display, selectedID)
-            refresh()
+            settle()
         }
+    }
+
+    /// `AppDelegate.goToShownSpace` to a desktop another monitor has on show.
+    func goToShownSpace(_ space: UInt64) {
+        guard let screen = screens.first(where: { $0.shown == space }) else { return }
+        pointerOnlyMonitor = nil
+        let here = Set(model.windows.filter { $0.spaceID == space && !$0.isMinimized }.map(\.id))
+        if let landed = onScreenFrontToBack.first(where: here.contains) {
+            focus(landed)
+            return
+        }
+        pointer = CGPoint(x: screen.frame.midX, y: screen.frame.midY)
+        warps.append(pointer)
+        pointerOnlyMonitor = (screen.id, model.selectedID)
+    }
+
+    /// `AppDelegate.cycleFocus`.
+    func cycle(by delta: Int) {
+        if let window = model.cycle(by: delta) { focus(window.id) }
+    }
+
+    /// `AppDelegate.scrolled`, up to the focus made once the wheel rests.
+    func wheel(_ steps: Int, overStrip number: Int) {
+        var steps = steps
+        switch model.visit(stripOn: displays[number - 1].id) {
+        case .stay: break
+        case .nothing: return
+        case .go(let monitor):
+            let isAiming = model.aimingID != nil, before = model.currentMonitorID
+            goTo(monitor: monitor, for: isAiming ? .aim : .wheel(focusDelay: 0.5))
+            // The aim is put on the first window there, which is the first step forward.
+            if isAiming, model.currentMonitorID != before, steps > 0 { steps -= 1 }
+        }
+        if model.aimingID != nil {
+            for _ in 0..<abs(steps) { model.moveAim(by: steps.signum()) }
+        } else {
+            _ = model.cycle(by: steps)
+        }
+    }
+
+    /// The wheel has rested. The window it stopped at is focused.
+    func wheelRests() {
+        clock += 0.5
+        if let id = model.selectedID { focus(id) }
+    }
+
+    /// A click on a strip's badge, which opens aiming.
+    func clickBadge(ofStrip number: Int) {
+        guard model.aimingID == nil else { return }
+        switch model.visit(stripOn: displays[number - 1].id) {
+        case .stay: break
+        case .nothing: return
+        case .go(let monitor): goTo(monitor: monitor, for: .aim)
+        }
+        guard !model.visibleWindows.isEmpty else { return }
+        model.beginAiming()
     }
 
     var onScreenFrontToBack: [CGWindowID] {

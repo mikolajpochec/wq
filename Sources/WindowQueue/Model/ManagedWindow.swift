@@ -27,6 +27,10 @@ struct ManagedWindow: Identifiable, Equatable {
         "\(bundleID ?? appName)\u{1}\(title)"
     }
 
+    func isSameApp(asOrderKey key: String) -> Bool {
+        key.hasPrefix("\(bundleID ?? appName)\u{1}")
+    }
+
     /// The name the user gave the window, else its title, else its application's name.
     var displayTitle: String {
         if let name = WindowMarks.shared.name(for: id) { return name }

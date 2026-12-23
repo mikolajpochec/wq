@@ -94,4 +94,16 @@ final class ModifierTapMonitorTests: XCTestCase {
         play(taps, [.control, [.control, .option], .option, [], .option, []])
         XCTAssertEqual(count(), 1)
     }
+
+    func testScrollingThatCoastsOnByItselfIsNoInterruption() {
+        XCTAssertFalse(ModifierTapMonitor.interrupts(.scrollWheel, momentum: .changed))
+        XCTAssertTrue(ModifierTapMonitor.interrupts(.scrollWheel, momentum: []))
+        XCTAssertTrue(ModifierTapMonitor.interrupts(.keyDown, momentum: []))
+    }
+
+    func testCapsLockIsNotAHeldModifierForHoverFocus() {
+        XCTAssertFalse(FocusFollowsMouse.isHoldingModifier(.capsLock))
+        XCTAssertTrue(FocusFollowsMouse.isHoldingModifier([.capsLock, .command]))
+        XCTAssertFalse(FocusFollowsMouse.isHoldingModifier([]))
+    }
 }

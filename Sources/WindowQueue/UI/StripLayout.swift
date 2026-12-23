@@ -62,7 +62,9 @@ struct StripLayout {
         if prefs.showSpaceBadge { elements.append(.badge) }
         var windowElements: [Int] = []
         var stackElement: Int?
-        let hidden = windows.filter { collapsed.contains($0.id) }
+        // Those in a group are in the group's tile, and one window on its own is no stack.
+        let ungrouped = windows.filter { collapsed.contains($0.id) && groups[$0.id] == nil }
+        let hidden = ungrouped.count > 1 ? ungrouped : []
         var groupElements: [Int: Int] = [:]
         for window in windows {
             // A window in a group is shown in that group, cascade or no cascade: the fullscreen
@@ -78,7 +80,7 @@ struct StripLayout {
                 }
                 continue
             }
-            if collapsed.contains(window.id) {
+            if collapsed.contains(window.id), !hidden.isEmpty {
                 if stackElement == nil {
                     stackElement = elements.count
                     elements.append(.hiddenStack(windows: hidden))
@@ -136,6 +138,21 @@ struct StripLayout {
 
     var windowCount: Int { windowElements.count }
 
+    /// Where the strip's content starts along its panel. A strip longer than its panel starts
+    /// before it, by as much as its alignment leaves hanging over that end.
+    static func start(inPanel length: CGFloat, content: CGFloat, leading: CGFloat, trailing: CGFloat,
+                      fraction: CGFloat) -> CGFloat {
+        leading + (length - leading - trailing - content) * fraction
+    }
+
+    /// The offset along the unscaled content that a point in the panel falls on. While aiming the
+    /// strip is drawn grown about the end it is aligned to, so the point is taken back through that.
+    func offset(atPanelPoint point: CGFloat, start: CGFloat, scale: CGFloat, fraction: CGFloat) -> CGFloat {
+        guard scale > 0 else { return point - start }
+        let anchor = totalHeight * fraction
+        return anchor + (point - start - anchor) / scale
+    }
+
     /// Windows drawn inside the hidden stack, in queue order.
     var hiddenWindows: [ManagedWindow] {
         for element in elements {
@@ -185,6 +202,14 @@ struct StripLayout {
         return nil
     }
 
+    /// The row of a group's strip a point falls on, counted from the strip's start, doors and the
+    /// back tile included. The group's strip fills its panel, drawn `scale` times its size.
+    static func groupRow(atPanelPoint point: CGFloat, scale: CGFloat, prefs: Preferences) -> Int? {
+        let offset = point / max(scale, 0.01) - StripMetrics.padding
+        guard offset >= 0 else { return nil }
+        return Int(offset / (StripMetrics.rowHeight(prefs: prefs) + StripMetrics.spacing))
+    }
+
     /// Whether the point falls on the current-workspace badge at the head of the strip.
     func isBadge(atOffsetFromTop offset: CGFloat) -> Bool {
         for (index, element) in elements.enumerated() {
@@ -217,6 +242,21 @@ struct StripLayout {
     /// Like `windowIndex(atOffsetFromTop:)`, but never misses: a point above or below every icon
     /// resolves to the first or last one. Dragging needs an answer for any position the cursor can
     /// reach, including well outside the strip.
+    /// The place an icon carried by `offset` is dropped at.
+    /// - Parameters:
+    ///   - origin: where it is now.
+    ///   - travel: how far the pointer itself has gone, where the strip has moved under it since.
+    ///   - hasMoved: it has been carried at all. A press that has not is a click where it is.
+    ///   - hasUnfolded: the fullscreen tile unfolded when the drag began, so its row has moved away from
+    ///     under the pointer. Within half a row of the start it still counts as where it was.
+    func dropIndex(start: CGFloat, offset: CGFloat, travel: CGFloat? = nil, origin: Int, hasUnfolded: Bool, hasMoved: Bool) -> Int? {
+        guard hasMoved else { return origin }
+        if hasUnfolded, windowElements.indices.contains(origin), abs(travel ?? offset) < heights[windowElements[origin]] / 2 {
+            return origin
+        }
+        return nearestWindowIndex(toOffsetFromTop: start + offset)
+    }
+
     func nearestWindowIndex(toOffsetFromTop offset: CGFloat) -> Int? {
         guard !windowElements.isEmpty else { return nil }
         if let hit = windowIndex(atOffsetFromTop: offset) { return hit }

@@ -39,6 +39,8 @@ struct QuickMark: Codable, Equatable {
         case window(CGWindowID)
         /// Nothing of the app is open: start it.
         case launch(bundleID: String)
+        /// The window is there, but out of the queue with its app hidden.
+        case hidden(CGWindowID)
         case gone
     }
 
@@ -48,10 +50,13 @@ struct QuickMark: Codable, Equatable {
     ///   - windows: the queue, in order.
     ///   - recent: window ids, most recently focused first.
     ///   - current: the window focused now.
-    func target(in windows: [ManagedWindow], recent: [CGWindowID], current: CGWindowID?) -> Target {
+    ///   - hidden: windows still open but out of the queue.
+    func target(in windows: [ManagedWindow], recent: [CGWindowID], current: CGWindowID?, hidden: Set<CGWindowID> = []) -> Target {
         switch kind {
         case .window:
-            if let windowID, windows.contains(where: { $0.id == windowID }) { return .window(windowID) }
+            // Window ids start over after a restart, so the number alone could be any app's window.
+            if let windowID, windows.contains(where: { $0.id == windowID && belongs($0) }) { return .window(windowID) }
+            if let windowID, hidden.contains(windowID) { return .hidden(windowID) }
             if let orderKey, let match = windows.first(where: { $0.orderKey == orderKey }) {
                 return .window(match.id)
             }
@@ -112,10 +117,40 @@ final class QuickMarkStore: ObservableObject {
         if recent.count > 200 { recent.removeLast(recent.count - 200) }
     }
 
+    /// A native tab came to the front in place of another: the mark goes along.
+    func renamed(_ old: CGWindowID, to new: CGWindowID) {
+        var changed = marks
+        for (key, mark) in marks where mark.kind == .window && mark.windowID == old { changed[key]?.windowID = new }
+        guard changed != marks else { return }
+        marks = changed
+        save()
+    }
+
+    /// Keeps what marked windows are found by up to date: titles change all the time, and after a
+    /// restart the title is all there is to go by.
+    /// - Parameter known: every window still open, those out of the queue too.
+    func refresh(from windows: [ManagedWindow], known: Set<CGWindowID> = []) {
+        var changed = marks
+        let queued = Set(windows.map(\.id))
+        for (key, mark) in marks where mark.kind == .window {
+            // Out of the queue but still open, it comes back. A window of the same name is not it.
+            if let id = mark.windowID, known.contains(id), !queued.contains(id) { continue }
+            guard let window = windows.first(where: { $0.id == mark.windowID && mark.belongs($0) })
+                    ?? windows.first(where: { $0.orderKey == mark.orderKey }),
+                  !window.title.isEmpty else { continue }
+            changed[key]?.windowID = window.id
+            changed[key]?.orderKey = window.orderKey
+            changed[key]?.title = window.displayTitle
+        }
+        guard changed != marks else { return }
+        marks = changed
+        saveSoon.request()
+    }
+
     /// The window's own marks, and its app's, for the popup to say what is already bound.
     func keys(for window: ManagedWindow) -> [Int] {
         marks.filter { _, mark in
-            mark.kind == .window ? mark.windowID == window.id : mark.belongs(window)
+            mark.belongs(window) && (mark.kind == .app || mark.windowID == window.id)
         }.keys.sorted()
     }
 
@@ -126,6 +161,12 @@ final class QuickMarkStore: ObservableObject {
         set(nil, keyCode: keyCode)
         return mark
     }
+
+    /// Writes down what is still waiting to be: the app is quitting.
+    func flush() { saveSoon.flush() }
+
+    /// For titles, which some windows change every second.
+    private lazy var saveSoon = DelayedSave(after: 10) { [weak self] in self?.save() }
 
     private func save() {
         let stored = Dictionary(uniqueKeysWithValues: marks.map { ("\($0.key)", $0.value) })

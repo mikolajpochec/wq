@@ -95,10 +95,20 @@ struct UpdateView: View {
     }
 }
 
+extension UpdateWindowController {
+    /// Whether the window has to be made again: there is none, or it offers an older release.
+    static func isOutdated(shown: String?, isVisible: Bool, available: String, isBusy: Bool) -> Bool {
+        !isVisible || (shown != available && !isBusy)
+    }
+}
+
 final class UpdateWindowController: NSObject, NSWindowDelegate {
     let window: NSWindow
+    /// The version on offer.
+    let version: String
 
     init(release: UpdateChecker.Release, updater: Updater) {
+        version = release.version
         window = NSWindow(contentRect: NSRect(origin: .zero, size: UpdateView.size),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()

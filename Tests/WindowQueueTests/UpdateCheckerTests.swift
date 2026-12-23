@@ -62,4 +62,19 @@ final class UpdateCheckerTests: XCTestCase {
         try FileManager.default.copyItem(atPath: "/bin/echo", toPath: app.appendingPathComponent("WindowQueue").path)
         XCTAssertFalse(Updater.isTrusted(dir.appendingPathComponent("WindowQueue.app")))
     }
+
+    func testACheckIsDueADayAfterTheLastHoweverLongTheMacSlept() {
+        let now = Date()
+        XCTAssertTrue(UpdateChecker.isDue(lastCheck: nil, now: now))
+        XCTAssertFalse(UpdateChecker.isDue(lastCheck: now.addingTimeInterval(-23 * 3600), now: now))
+        XCTAssertTrue(UpdateChecker.isDue(lastCheck: now.addingTimeInterval(-24 * 3600), now: now))
+        XCTAssertTrue(UpdateChecker.isDue(lastCheck: now.addingTimeInterval(3600), now: now), "the clock was put back")
+    }
+
+    /// The working app would be replaced by one that does not open.
+    func testAnUpdateForANewerMacOSIsNotInstalled() {
+        let here = OperatingSystemVersion(majorVersion: 14, minorVersion: 5, patchVersion: 0)
+        for fits in ["14.0", "14.5", "14", "13.6.1", nil] { XCTAssertTrue(Updater.runs(on: here, minimum: fits), fits ?? "none") }
+        for newer in ["15.0", "14.6", "14.5.1", "27"] { XCTAssertFalse(Updater.runs(on: here, minimum: newer), newer) }
+    }
 }

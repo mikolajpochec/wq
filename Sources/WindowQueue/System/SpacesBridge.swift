@@ -13,6 +13,11 @@ final class SpacesBridge {
     private typealias CopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
     private typealias WindowBoolQueryFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Bool>) -> Int32
 
+    private typealias QueryWindowsFn = @convention(c) (Int32, CFArray, Int32) -> Unmanaged<CFTypeRef>?
+    private typealias QueryResultFn = @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
+    private typealias IteratorAdvanceFn = @convention(c) (CFTypeRef) -> Bool
+    private typealias IteratorIDFn = @convention(c) (CFTypeRef) -> UInt32
+
     /// `kCGSSpaceIncludesCurrent | kCGSSpaceIncludesOthers | kCGSSpaceIncludesUser`
     private static let allSpacesMask: Int32 = 7
     /// Space "type" value for a normal user desktop; 4 is a fullscreen space.
@@ -22,6 +27,11 @@ final class SpacesBridge {
     private let copyManagedDisplaySpaces: CopyManagedDisplaySpacesFn?
     private let copySpacesForWindows: CopySpacesForWindowsFn?
     private let windowIsOrderedIn: WindowBoolQueryFn?
+    private let queryWindows: QueryWindowsFn?
+    private let queryResult: QueryResultFn?
+    private let iteratorAdvance: IteratorAdvanceFn?
+    private let iteratorWindowID: IteratorIDFn?
+    private let iteratorParentID: IteratorIDFn?
 
     private init() {
         let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
@@ -36,6 +46,11 @@ final class SpacesBridge {
         copyManagedDisplaySpaces = symbol("CGSCopyManagedDisplaySpaces", as: CopyManagedDisplaySpacesFn.self)
         copySpacesForWindows = symbol("CGSCopySpacesForWindows", as: CopySpacesForWindowsFn.self)
         windowIsOrderedIn = symbol("SLSWindowIsOrderedIn", as: WindowBoolQueryFn.self)
+        queryWindows = symbol("SLSWindowQueryWindows", as: QueryWindowsFn.self)
+        queryResult = symbol("SLSWindowQueryResultCopyWindows", as: QueryResultFn.self)
+        iteratorAdvance = symbol("SLSWindowIteratorAdvance", as: IteratorAdvanceFn.self)
+        iteratorWindowID = symbol("SLSWindowIteratorGetWindowID", as: IteratorIDFn.self)
+        iteratorParentID = symbol("SLSWindowIteratorGetParentID", as: IteratorIDFn.self)
     }
 
     var isAvailable: Bool {
@@ -94,7 +109,25 @@ final class SpacesBridge {
         let currentSpaceID: UInt64?
     }
 
+    /// Set for the length of `reading`, on the main thread only.
+    private var snapshot: [DisplaySpaces]?
+
+    /// Runs `body` with every question about desktops answered from one reading of them. Each
+    /// property here asks the WindowServer anew, which a caller wanting several of them at once
+    /// (the desktop poll, a few times a second) paid for a dozen times over.
+    func reading<T>(_ body: () -> T) -> T {
+        guard Thread.isMainThread, snapshot == nil else { return body() }
+        snapshot = readDisplays()
+        defer { snapshot = nil }
+        return body()
+    }
+
     private func displays() -> [DisplaySpaces] {
+        if Thread.isMainThread, let snapshot { return snapshot }
+        return readDisplays()
+    }
+
+    private func readDisplays() -> [DisplaySpaces] {
         guard let copyManagedDisplaySpaces,
               let raw = copyManagedDisplaySpaces(connectionID)?.takeRetainedValue() as? [[String: Any]]
         else { return [] }
@@ -264,6 +297,45 @@ final class SpacesBridge {
         guard let windowIsOrderedIn else { return nil }
         var result = false
         guard windowIsOrderedIn(connectionID, windowID, &result) == 0 else { return nil }
+        return result
+    }
+
+    /// Those of these windows the WindowServer still has, on display or not.
+    static func existing(_ ids: Set<CGWindowID>) -> Set<CGWindowID> {
+        guard !ids.isEmpty else { return [] }
+        // The array holds the bare numbers, not objects.
+        var values = ids.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+        guard let array = CFArrayCreate(nil, &values, values.count, nil),
+              let list = CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]] else { return [] }
+        return Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+    }
+
+    /// `CGWindowListCreate`, which Swift hides, for the bare ids, much quicker than every window's details.
+    private static let listWindows = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreate")
+        .map { unsafeBitCast($0, to: (@convention(c) (UInt32, CGWindowID) -> Unmanaged<CFArray>?).self) }
+
+    /// The highest window id given out so far. They only ever go up.
+    static func newestWindowID() -> CGWindowID {
+        guard let array = listWindows?(0, kCGNullWindowID)?.takeRetainedValue() else { return .max }
+        return (0..<CFArrayGetCount(array)).reduce(0) { newest, index in
+            max(newest, CGWindowID(UInt(bitPattern: CFArrayGetValueAtIndex(array, index))))
+        }
+    }
+
+    /// The window each of these is attached to, for the ones attached to any: a find bar or a hover
+    /// card to its browser window. Works for windows on every desktop.
+    func parents(ofWindows windowIDs: [CGWindowID]) -> [CGWindowID: CGWindowID] {
+        guard let queryWindows, let queryResult, let iteratorAdvance, let iteratorWindowID,
+              let iteratorParentID, !windowIDs.isEmpty,
+              let query = queryWindows(connectionID, windowIDs.map { NSNumber(value: $0) } as CFArray,
+                                       Int32(windowIDs.count))?.takeRetainedValue(),
+              let iterator = queryResult(query)?.takeRetainedValue()
+        else { return [:] }
+        var result: [CGWindowID: CGWindowID] = [:]
+        while iteratorAdvance(iterator) {
+            let parent = iteratorParentID(iterator)
+            if parent != 0 { result[iteratorWindowID(iterator)] = parent }
+        }
         return result
     }
 
