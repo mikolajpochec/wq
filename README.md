@@ -23,61 +23,62 @@ it, and carry a window earlier or later.
 
 <img src="docs/assets/keys-queue.svg" alt="⌥[ / ⌥] previous / next window; ⌥⇧[ / ⌥⇧] move the window earlier / later">
 
-<img src="docs/assets/queue.gif" width="600" alt="Cycling through windows and moving one in the queue">
+<img src="docs/assets/queue.webp" width="600" alt="Stepping through windows and carrying one up the queue">
 
-### Aiming mode
-Tap <kbd>⌥</kbd> on its own to aim at windows without focusing them. Add <kbd>⇧</kbd> to aim at
-several, then act on all of them at once.
+### Tiling that follows the queue
+Tap <kbd>⌥</kbd> on its own to aim at windows, then pick a layout. Reorder the queue and the tiles
+follow. Fixed-shape windows like the iOS Simulator keep their proportions.
 
-<img src="docs/assets/keys-aiming.svg" alt="Tap ⌥ to start aiming; [ / ] move the aim; ⇧] aim at more windows; ↩ focus">
+<img src="docs/assets/keys-tiling.svg" alt="While aiming: ⇧] aim at windows; → go to the layouts; ↩ tile; ⌥⇧[ / ⌥⇧] move a window, the tiles follow">
 
-<img src="docs/assets/aiming.gif" width="600" alt="Aiming at windows in aiming mode">
+<img src="docs/assets/tiling.webp" width="600" alt="Tiling the Simulator, Code and Terminal, then reordering them">
 
-### Tiling that fits
-Aim at windows and pick a layout. Fixed-shape windows like the iOS Simulator keep their
-proportions, and reordering the queue lays the tiles out again.
+### Shortcuts that are yours
+Change any shortcut, and add your own. Open Raycast, Spotlight or Alfred with a double tap of
+<kbd>⌥</kbd>, or put any shell command on a key, such as opening a new terminal window.
 
-<img src="docs/assets/keys-tiling.svg" alt="While aiming: ⇧] aim at windows; → open the layouts; ↩ tile; ⌥[ move a window, the tiles follow">
+<img src="docs/assets/keys-shortcuts.svg" alt="Double tap ⌥ to open Raycast, Spotlight or Alfred; ⌥↩ a command of your own, such as a new terminal">
 
-<img src="docs/assets/tiling.gif" width="600" alt="Tiling Xcode, the Simulator and Safari, then reordering them">
+<img src="docs/assets/shortcuts.webp" width="600" alt="Choosing what a double tap does and recording a shortcut in Settings, then opening Music from the launcher and a new terminal">
 
-### Groups
-<kbd>G</kbd> in aiming mode bundles windows into one strip entry. Lock a group and cycling stays
-inside it.
+### Act on many windows at once
+Tap <kbd>⌥</kbd> on its own to aim at windows without leaving the one you are in. Aim at one or at
+several, then focus, group, tile, move or close them with one key.
 
-<img src="docs/assets/keys-groups.svg" alt="While aiming: G groups the aimed windows; ⌃⌥L locks cycling to the group">
+<img src="docs/assets/keys-aiming.svg" alt="Tap ⌥ to start aiming; [ / ] move the aim; ⇧] aim at more windows; ↩ focus; Q close every aimed window">
 
-<img src="docs/assets/groups.gif" width="600" alt="Grouping two windows and locking cycling to them">
+<img src="docs/assets/aiming.webp" width="600" alt="Aiming at three windows and closing them together">
 
 ### Workspaces
-Jump to a workspace by number, take the window along, or find an empty one.
+Jump to a workspace by number, find an empty one, or take the window along. It goes
+straight there and your pointer stays where it is.
 
 <img src="docs/assets/keys-workspaces.svg" alt="⌥1…9 go to workspace; ⌥⇧1…9 take the window there; ⌥0 go to an empty workspace">
 
-<img src="docs/assets/workspaces.gif" width="600" alt="Switching workspaces and moving a window to another">
+<img src="docs/assets/workspaces.webp" width="600" alt="Switching workspaces and taking a window along">
 
-### Window finder
-Type part of a window's name and go straight there.
+### Groups
+Put the windows of one job together and they take a single place in the strip. Step into a group
+to see what is in it, or lock it and cycling stays inside until you are done.
 
-<img src="docs/assets/keys-search.svg" alt="⌥Space find a window by name">
+<img src="docs/assets/keys-groups.svg" alt="Tap ⌥ to start aiming; ⇧] aim at more windows; G group them; ⌃⌥L lock cycling to the group">
 
-<img src="docs/assets/search.gif" width="600" alt="Finding Terminal by typing">
+<img src="docs/assets/groups.webp" width="600" alt="Grouping Mail and Chat next to an existing group, then cycling locked to the new group">
 
-### Declutter
-Every window in view at once, none on top of another, resized as little as possible.
+<details>
+<summary><h3>More features</h3></summary>
 
-<img src="docs/assets/keys-declutter.svg" alt="⌥D spread out every window in view">
+- **Window finder** (<kbd>⌥</kbd> <kbd>Space</kbd>) that takes you to a window when you type part of its name.
+- **Declutter** (<kbd>⌥</kbd> <kbd>D</kbd>) that brings every window into view, none on top of another, resized as little as possible.
+- **Bound keys** that jump straight to a window or an app.
+- **Preferred sizes** (test feature) that keep a window's width, height or ratio when tiled.
+- **Fullscreen and maximize** that keep clear of the strip.
+- **Multiple monitors**, each with its own strip.
+- **Focus follows the mouse**, if you like it that way.
+- **Pictures and recordings** of a single window.
+- **A welcome tour** that lets you try it all on a pretend desktop.
 
-<img src="docs/assets/declutter.gif" width="600" alt="Overlapping windows spreading out">
-
-### Drag to reorder
-Drag an icon along the strip to move its window in the queue.
-
-<img src="docs/assets/drag.gif" width="600" alt="Dragging an icon to the top of the strip">
-
-**And more:** maximize and fullscreen, multiple monitors, focus follows the mouse, window photos
-and screen recording, a launcher shortcut, shortcuts of your own that run any command, and every
-shortcut remappable. A welcome tour lets you try it all on a pretend desktop.
+</details>
 
 ---
 
