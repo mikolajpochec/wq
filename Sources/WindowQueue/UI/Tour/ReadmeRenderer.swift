@@ -1,17 +1,9 @@
 import AppKit
-import SwiftUI
 
-/// The README's pictures: short scenes played on the tour's pretend desktop, saved frame by frame
-/// (Scripts/make-readme-assets.sh turns them into GIFs), and the keys of each feature as SVG
-/// keycaps. Uses the default settings, not the user's, so the pictures match a fresh install.
-/// Run as `WindowQueue --render readme <dir>`.
+/// The keys of each feature in the README as SVG keycaps. Uses the default settings, not the user's,
+/// so the pictures match a fresh install. The animations are drawn by Scripts/readme-pictures/draw.py.
+/// Run as `WindowQueue --render readme <dir>`, or everything with Scripts/make-readme-assets.sh.
 enum ReadmeRenderer {
-    struct Scene {
-        let name: String
-        let setup: SimSetup
-        let steps: [TourModel.DemoStep]
-    }
-
     /// One picture of keys: a row per shortcut, the keys on the left and what they do on the right.
     struct Keys {
         struct Row {
@@ -30,45 +22,7 @@ enum ReadmeRenderer {
         return prefs
     }
 
-    static let fps: Double = 15
-
-    static var scenes: [Scene] {
-        let four: [SimWindow] = [.safari, .notes, .terminal, .mail]
-        return [
-            Scene(name: "queue", setup: SimSetup(windows: four),
-                  steps: [.wait(0.9), .action(.cycleNext), .wait(0.8), .action(.cycleNext), .wait(0.8), .action(.cycleNext),
-                          .wait(1), .action(.moveLeft), .wait(0.8), .action(.moveLeft), .wait(0.8), .action(.moveLeft),
-                          .wait(1.6)]),
-            Scene(name: "aiming", setup: SimSetup(windows: four + [.music]),
-                  steps: [.wait(0.9), .superTap, .wait(0.9), .key(.next), .wait(0.6), .key(.next), .wait(0.6),
-                          .key(.next, extend: true), .wait(0.6), .key(.next, extend: true), .wait(1.2), .key(.cancel),
-                          .wait(0.8), .superTap, .wait(0.7), .key(.next), .wait(0.6), .key(.next), .wait(0.6), .key(.next),
-                          .wait(0.8), .superTap, .wait(1.6)]),
-            Scene(name: "tiling", setup: SimSetup(windows: [.xcode, .simulator, .safari, .terminal]),
-                  steps: [.wait(0.9), .superTap, .wait(0.7), .key(.next, extend: true), .wait(0.6), .key(.next, extend: true),
-                          .wait(0.8), .key(.into), .wait(1.1), .key(.enter), .wait(1.6), .superTap, .wait(0.7), .key(.next),
-                          .wait(0.7), .key(.previous, carry: true), .wait(1.6), .key(.cancel), .wait(1.2)]),
-            Scene(name: "groups", setup: SimSetup(windows: four + [.music]),
-                  steps: [.wait(0.9), .superTap, .wait(0.7), .key(.next), .wait(0.6), .key(.next, extend: true), .wait(0.8),
-                          .bareAction(.toggleGroup), .wait(1.4), .action(.toggleGroupLock), .wait(1.2), .action(.cycleNext),
-                          .wait(0.8), .action(.cycleNext), .wait(0.8), .action(.cycleNext), .wait(1), .action(.toggleGroupLock),
-                          .wait(1.4)]),
-            Scene(name: "workspaces", setup: SimSetup(windows: four, spaces: [3: 2, 4: 2], spaceCount: 3),
-                  steps: [.wait(0.8), .action(.space2), .wait(1.3), .action(.space1), .wait(1.1), .action(.cycleNext),
-                          .wait(0.9), .action(.moveToSpace2), .wait(1.5), .action(.goToEmptySpace), .wait(1.4),
-                          .action(.space1), .wait(1.3)]),
-            Scene(name: "search", setup: SimSetup(windows: four + [.music]),
-                  steps: [.wait(0.8), .action(.search), .wait(0.8), .type("t"), .wait(0.35), .type("e"), .wait(0.35),
-                          .type("r"), .wait(1.1), .key(.enter), .wait(1.8)]),
-            Scene(name: "declutter", setup: SimSetup(windows: four + [.music]),
-                  steps: [.wait(1.2), .action(.declutter), .wait(2.8)]),
-            Scene(name: "drag", setup: SimSetup(windows: four),
-                  steps: [.wait(0.6), .pointer(SimWindow.mail.id), .wait(0.8), .lift(SimWindow.mail.id), .wait(0.4),
-                          .dragStep(-1), .wait(0.45), .dragStep(-1), .wait(0.45), .dragStep(-1), .wait(0.6), .drop,
-                          .wait(0.8), .pointer(nil), .wait(1.2)]),
-        ]
-    }
-
+    /// In the order of the README.
     static var keys: [Keys] {
         let prefs = self.prefs
         func caps(_ action: HotkeyAction) -> [String] {
@@ -82,86 +36,42 @@ enum ReadmeRenderer {
                 Row(groups: [caps(.cyclePrevious), caps(.cycleNext)], text: "Previous / next window"),
                 Row(groups: [caps(.moveLeft), caps(.moveRight)], text: "Move the window earlier / later"),
             ]),
+            Keys(name: "tiling", rows: [
+                Row(groups: [["⇧", "]"]], text: "While aiming: aim at windows"),
+                Row(groups: [["→"]], text: "Go to the layouts"),
+                Row(groups: [["↩"]], text: "Tile"),
+                Row(groups: [caps(.moveLeft), caps(.moveRight)], text: "Move a window; the tiles follow"),
+            ]),
+            Keys(name: "shortcuts", rows: [
+                Row(groups: [[superKey, superKey]], text: "Double tap to open Raycast, Spotlight or Alfred"),
+                Row(groups: [[superKey, "↩"]], text: "A command of your own, such as a new terminal"),
+            ]),
             Keys(name: "aiming", rows: [
                 Row(groups: [[superKey]], text: "Tap on its own to start aiming"),
                 Row(groups: [["["], ["]"]], text: "Move the aim"),
                 Row(groups: [["⇧", "]"]], text: "Aim at more windows"),
                 Row(groups: [["↩"]], text: "Focus the aimed window"),
-            ]),
-            Keys(name: "tiling", rows: [
-                Row(groups: [["⇧", "]"]], text: "While aiming: aim at windows"),
-                Row(groups: [["→"]], text: "Open the layouts"),
-                Row(groups: [["↩"]], text: "Tile"),
-                Row(groups: [[superKey, "["]], text: "Move a window; the tiles follow"),
-            ]),
-            Keys(name: "groups", rows: [
-                Row(groups: [["G"]], text: "While aiming: group the aimed windows"),
-                Row(groups: [caps(.toggleGroupLock)], text: "Lock cycling to the group"),
+                Row(groups: [[caps(.closeWindow).last ?? ""]], text: "Close every aimed window"),
             ]),
             Keys(name: "workspaces", rows: [
                 Row(groups: [caps(.space1) + ["…9"]], text: "Go to workspace 1–9"),
                 Row(groups: [caps(.moveToSpace1) + ["…9"]], text: "Take the window there"),
                 Row(groups: [caps(.goToEmptySpace)], text: "Go to an empty workspace"),
             ]),
-            Keys(name: "search", rows: [
-                Row(groups: [caps(.search)], text: "Find a window by name"),
-            ]),
-            Keys(name: "declutter", rows: [
-                Row(groups: [caps(.declutter)], text: "Spread out every window in view"),
+            Keys(name: "groups", rows: [
+                Row(groups: [[superKey]], text: "Tap on its own to start aiming"),
+                Row(groups: [["⇧", "]"]], text: "Aim at more windows"),
+                Row(groups: [["G"]], text: "Group them"),
+                Row(groups: [caps(.toggleGroupLock)], text: "Lock cycling to the group"),
             ]),
         ]
     }
 
     static func render(to directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let prefs = self.prefs
-        for scene in scenes {
-            record(scene, prefs: prefs, to: directory.appendingPathComponent(scene.name))
-        }
         for keys in keys {
             try? svg(keys).write(to: directory.appendingPathComponent("keys-\(keys.name).svg"), atomically: true, encoding: .utf8)
         }
-    }
-
-    private static func record(_ scene: Scene, prefs: Preferences, to directory: URL) {
-        try? FileManager.default.removeItem(at: directory)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let sim = TourSim()
-        sim.reset(scene.setup)
-        let size = SimDesktopView.size
-        let host = NSHostingView(rootView: SimDesktopView(sim: sim, prefs: prefs, cornerRadius: 0).environment(\.colorScheme, .light))
-        host.frame = NSRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: size.width, height: size.height),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .aqua)
-        window.contentView = host
-        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-
-        var frame = 0
-        var clock = Date()
-        func capture(for seconds: TimeInterval) {
-            let end = clock.addingTimeInterval(seconds)
-            while clock < end {
-                RunLoop.current.run(until: clock)
-                host.layoutSubtreeIfNeeded()
-                if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                    host.cacheDisplay(in: host.bounds, to: rep)
-                    let name = String(format: "frame-%04d.png", frame)
-                    try? rep.representation(using: .png, properties: [:])?.write(to: directory.appendingPathComponent(name))
-                }
-                frame += 1
-                clock = clock.addingTimeInterval(1 / fps)
-            }
-        }
-        for step in scene.steps {
-            if case .wait(let seconds) = step {
-                capture(for: seconds)
-            } else {
-                TourModel.perform(step, on: sim, prefs: prefs)
-            }
-        }
-        window.close()
     }
 
     /// Small keycaps, one per key, and what the keys do beside them. The text is a mid grey that
