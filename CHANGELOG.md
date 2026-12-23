@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.3 (2026-12-24)
+
+- **Preferred window sizes are no longer marked as a test feature.** They work as before; only the label is gone, from What's New and the guide.
+
 ## 1.7.2 (2026-12-24)
 
 **Welcome tour**
