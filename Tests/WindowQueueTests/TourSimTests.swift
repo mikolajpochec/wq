@@ -396,6 +396,25 @@ final class TourSimTests: XCTestCase {
         XCTAssertTrue(ShowcasedFeature.unseen(in: again.seenNewFeatures).isEmpty, "the flag survives a save")
     }
 
+    /// A feature is new for as long as the app is on the minor version that brought it.
+    func testAFeatureIsNewOnlyWithinItsMinorVersion() {
+        XCTAssertEqual(ShowcasedFeature.new(in: "1.6.1"), [.monitorBrackets])
+        XCTAssertEqual(ShowcasedFeature.new(in: "1.6.3"), [.monitorBrackets])
+        XCTAssertEqual(ShowcasedFeature.new(in: "1.7.0"), [.preferredSize])
+        XCTAssertEqual(ShowcasedFeature.new(in: "1.7.12"), [.preferredSize])
+        XCTAssertEqual(ShowcasedFeature.new(in: "1.8.0"), [])
+        XCTAssertEqual(ShowcasedFeature.new(in: "2.7.0"), [], "another major version")
+        XCTAssertEqual(ShowcasedFeature.new(in: "1.70.0"), [])
+        XCTAssertEqual(ShowcasedFeature.new(in: "0"), [], "a bare binary has no version")
+    }
+
+    func testEveryShowcasedFeatureNamesItsVersion() {
+        for feature in ShowcasedFeature.allCases {
+            XCTAssertTrue(ShowcasedFeature.new(in: feature.addedIn).contains(feature), feature.rawValue)
+            XCTAssertEqual(feature.addedIn.split(separator: ".").compactMap { Int($0) }.count, 3, feature.rawValue)
+        }
+    }
+
     func testTheKeyAfterTheSizeShortcutKeepsTheCurrentWidth() throws {
         let sim = TourSim()
         sim.animated = false
@@ -599,6 +618,159 @@ final class TourModelTests: XCTestCase {
         model.stop()
     }
 
+    func testEveryTipListsWhatToDo() {
+        let store = PreferencesStore(unsaved: Preferences())
+        let model = TourModel(store: store)
+        model.show(.tips, scheduled: false)
+        for (index, tip) in model.tips.enumerated() {
+            model.showTip(index, scheduled: false)
+            XCTAssertEqual(model.tasks.map(\.event), tip.goals.map(\.event), tip.id)
+            for task in model.tasks { XCTAssertFalse(task.text.isEmpty, "\(tip.id): \(task.event)") }
+        }
+        model.showTip(0, scheduled: false)
+        XCTAssertEqual(model.tasks.map(\.keys), [["⌥2"], ["⌥⇧1"], ["⌥0"]], "keys that can be pressed as they stand")
+        model.stop()
+    }
+
+    func testTheNextThingToDoMovesOnAsTasksAreDone() throws {
+        let (model, index) = try tour(atTip: "fullscreen")
+        XCTAssertEqual(model.nextTask?.event, .fullscreened)
+        model.handleKey(keyCode: kVK_ANSI_F, flags: .option)
+        XCTAssertEqual(model.tasks.map(model.isDone), [true, false])
+        XCTAssertEqual(model.nextTask?.event, .restored)
+        model.handleKey(keyCode: kVK_ANSI_F, flags: .option)
+        XCTAssertEqual(model.tasks.map(model.isDone), [true, true])
+        XCTAssertNil(model.nextTask)
+        settle()
+        model.showTip(index, scheduled: false)
+        XCTAssertNil(model.nextTask, "the preview is on")
+        model.finishDemo()
+        XCTAssertEqual(model.tasks.map(model.isDone), [true, true], "a tip done before stays done")
+        XCTAssertNil(model.nextTask)
+    }
+
+    func testTasksCanBeDoneInAnyOrder() {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.show(.basics, scheduled: false)
+        model.click(SimWindow.notes.id)
+        XCTAssertEqual(model.tasks.map(model.isDone), [false, false, true])
+        XCTAssertEqual(model.nextTask?.event, .cycled)
+    }
+
+    func testTheWayOnShowsAsSoonAsATipIsDone() throws {
+        let (model, index) = try tour(atTip: "fullscreen")
+        XCTAssertNil(model.continueHint)
+        model.handleKey(keyCode: kVK_ANSI_F, flags: .option)
+        XCTAssertNil(model.continueHint, "one of its two shortcuts is still to do")
+        model.handleKey(keyCode: kVK_ANSI_F, flags: .option)
+        XCTAssertEqual(model.continueHint, .init(keys: ["↩"], text: "for the next tip"))
+        settle()
+        model.playDemo(scheduled: false)
+        XCTAssertNil(model.continueHint, "a preview is on")
+        model.showTip(index + 1, scheduled: false)
+        model.finishDemo()
+        XCTAssertNil(model.continueHint, "the next tip has its own things to do")
+    }
+
+    /// Return still belongs to the open search or aim, so the hint says how to get out of it first.
+    func testTheWayOnLeadsOutOfWhatTakesReturn() throws {
+        let (model, index) = try tour(atTip: "search")
+        model.handleKey(keyCode: kVK_Space, flags: .option)
+        XCTAssertTrue(model.sim.searchOpen)
+        XCTAssertEqual(model.continueHint, .init(keys: ["esc", "↩"], text: "for the next tip"))
+        model.handleKey(keyCode: kVK_Escape, flags: [])
+        XCTAssertEqual(model.continueHint, .init(keys: ["↩"], text: "for the next tip"))
+        settle()
+        model.superTap()
+        XCTAssertEqual(model.continueHint?.keys, ["esc", "↩"])
+        model.handleKey(keyCode: kVK_Escape, flags: [])
+        model.handleKey(keyCode: kVK_Return, flags: [])
+        XCTAssertEqual(model.tipIndex, index + 1)
+        model.stop()
+    }
+
+    /// Whatever a tip leaves open, the keys the hint names do lead on.
+    func testTheKeysOfTheHintLeadOnFromEveryTip() {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.show(.tips, scheduled: false)
+        for index in model.tips.indices.dropLast() {
+            model.showTip(index, scheduled: false)
+            model.finishDemo()
+            let tip = model.tips[index]
+            for step in tip.preview {
+                model.run(step)
+                if model.isStepDone { break }
+            }
+            settle(0.05)
+            guard let hint = model.continueHint else { XCTFail("no hint after \(tip.id)"); continue }
+            for key in hint.keys { model.handleKey(keyCode: key == "esc" ? kVK_Escape : kVK_Return, flags: []) }
+            XCTAssertEqual(model.tipIndex, index + 1, tip.id)
+        }
+        model.stop()
+    }
+
+    func testTheWayOnFromTheLessons() {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.show(.welcome, scheduled: false)
+        XCTAssertNil(model.continueHint, "nothing to do there")
+        model.show(.basics, scheduled: false)
+        XCTAssertNil(model.continueHint)
+        model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: .option)
+        model.handleKey(keyCode: kVK_ANSI_LeftBracket, flags: [.option, .shift])
+        XCTAssertNil(model.continueHint)
+        model.click(SimWindow.notes.id)
+        XCTAssertEqual(model.continueHint, .init(keys: ["↩"], text: "to go on to Aiming"))
+        model.takesReturn = false
+        XCTAssertNil(model.continueHint, "Return is the window's own")
+    }
+
+    func testTheWayOnFromTilingWithTheAimStillOpen() {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.show(.tiling, scheduled: false)
+        let into = Int(model.intoArrow == "→" ? kVK_RightArrow : model.intoArrow == "←" ? kVK_LeftArrow
+            : model.intoArrow == "↓" ? kVK_DownArrow : kVK_UpArrow)
+        func openLayouts() {
+            if !model.sim.aiming { model.superTap() }
+            model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: .shift)
+            model.handleKey(keyCode: into, flags: [])
+        }
+        openLayouts()
+        model.handleKey(keyCode: kVK_Return, flags: [])
+        if !model.sim.aiming { model.superTap() }
+        model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: .option)
+        model.handleKey(keyCode: kVK_ANSI_LeftBracket, flags: .option)
+        if model.sim.aiming { model.handleKey(keyCode: kVK_Escape, flags: []) }
+        openLayouts()
+        model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: [])
+        model.handleKey(keyCode: kVK_Return, flags: [])
+        XCTAssertTrue(model.isStepDone, "\(model.done)")
+        if model.sim.aiming { model.handleKey(keyCode: kVK_Escape, flags: []) }
+        XCTAssertEqual(model.continueHint, .init(keys: ["↩"], text: "to go on to Setup"))
+        openLayouts()
+        let hint = model.continueHint
+        XCTAssertEqual(hint?.keys, ["esc", "esc", "↩"], "out of the layouts, then out of aiming")
+        for key in hint?.keys ?? [] { model.handleKey(keyCode: key == "esc" ? kVK_Escape : kVK_Return, flags: []) }
+        XCTAssertEqual(model.page, .setup)
+    }
+
+    func testTheWayOnFromTheLastTipSaysItFinishes() throws {
+        let (model, index) = try tour(atTip: "declutter")
+        for tip in model.tips.indices where tip != index {
+            model.showTip(tip, scheduled: false)
+            model.finishDemo()
+            for step in model.tips[tip].preview { model.run(step) }
+            settle(0.05)
+        }
+        model.showTip(index, scheduled: false)
+        model.finishDemo()
+        model.handleKey(keyCode: kVK_ANSI_D, flags: .option)
+        XCTAssertEqual(model.continueHint, .init(keys: ["↩"], text: "to finish the tips"))
+    }
+
     func testTheLastTipLeadsToTheEnd() throws {
         let (model, index) = try tour(atTip: "declutter")
         for tip in model.tips.indices where tip != index {
@@ -659,6 +831,21 @@ final class TourModelTests: XCTestCase {
                 XCTAssertLessThanOrEqual(height + spare, TourView.pageHeight, "\(page) with \(key)")
             }
         }
+    }
+
+    /// The way on comes under the tasks once they are done, and the page still has to fit.
+    func testADoneLessonFitsTheWindow() {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.show(.basics, scheduled: false)
+        model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: .option)
+        model.handleKey(keyCode: kVK_ANSI_LeftBracket, flags: [.option, .shift])
+        model.click(SimWindow.notes.id)
+        XCTAssertNotNil(model.continueHint)
+        let height = NSHostingController(rootView: TourView(model: model).pageContent)
+            .sizeThatFits(in: NSSize(width: TourView.size.width, height: 10_000)).height
+        XCTAssertGreaterThan(height, 300)
+        XCTAssertLessThanOrEqual(height, TourView.pageHeight)
     }
 
     func testStartingTheTourAnewStartsTheTipsAnew() throws {

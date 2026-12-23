@@ -10,7 +10,7 @@ struct TourView: View {
     @ObservedObject var sim: TourSim
     var close: () -> Void = {}
 
-    static let size = NSSize(width: 980, height: 690)
+    static let size = NSSize(width: 980, height: 716)
     private static let headerHeight: CGFloat = 46
     private static let footerHeight: CGFloat = 54
     /// What a page has to fit in, its margins included.
@@ -95,7 +95,8 @@ struct TourView: View {
                     .controlSize(.large)
                     .buttonStyle(.borderedProminent)
             } else {
-                if model.returnContinues && model.page != .tips {
+                // The pages with things to do say it under those, once they are done.
+                if model.returnContinues && model.continueHint == nil {
                     returnHint
                 }
                 Button("Next") { model.next() }
@@ -114,6 +115,33 @@ struct TourView: View {
             KeyCaps(text: "↩", small: true)
         }
         .padding(.trailing, 4)
+    }
+
+    /// The way on, right under what the user was asked to do and as soon as all of it is done.
+    @ViewBuilder
+    private var continueRow: some View {
+        if let hint = model.continueHint {
+            Button { model.goOn() } label: {
+                HStack(spacing: 6) {
+                    Text("Press")
+                    ForEach(Array(hint.keys.enumerated()), id: \.offset) { index, key in
+                        if index > 0 { Text("then") }
+                        KeyCaps(text: key, small: true)
+                    }
+                    Text(hint.text)
+                    Spacer(minLength: 0)
+                    Image(systemName: "arrow.right")
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.green.opacity(0.25)))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green.opacity(0.7), lineWidth: 1.5))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .transition(.opacity)
+        }
     }
 
     // MARK: - Building blocks
@@ -177,48 +205,66 @@ struct TourView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.1)))
     }
 
-    /// The page's "Your turn" checklist, right under the desktop it is done on.
-    private var tasks: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text("YOUR TURN").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
-                      alignment: .leading, spacing: 7) {
-                ForEach(Array(model.tasks.enumerated()), id: \.offset) { _, item in
-                    let done = model.done.contains(item.event)
-                    HStack(spacing: 7) {
-                        Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(done ? Color.green : Color.secondary)
-                            .contentTransition(.symbolEffect(.replace))
-                        Text(.init(item.text)).font(.system(size: 12))
-                            .strikethrough(done, color: .secondary)
-                            .foregroundStyle(done ? .secondary : .primary)
+    /// What the user is asked to do, right under the desktop it is done on. The one thing on the page to
+    /// act on, so it stands out: the keys are caps, the next step is marked, and the way on comes last.
+    private var yourTurn: some View {
+        let done = model.isStepDone, watching = model.demoPlaying
+        let tint = done ? Color.green : watching ? Color.secondary : Color.accentColor
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(done ? (model.page == .tips ? "You've got it" : "That's all of it") : watching ? "Watch, then it's your turn" : "Your turn",
+                      systemImage: done ? "checkmark.circle.fill" : watching ? "play.circle.fill" : "hand.point.up.left.fill")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(tint)
+                Text(done ? "Keep trying it for as long as you like." : watching ? "" : "Do this on the desktop above. Your real windows stay put.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if model.page == .tips {
+                    if watching {
+                        Button("Try It Now") { model.finishDemo() }.controlSize(.small)
+                    } else {
+                        Button("Watch Preview") { model.playDemo() }.controlSize(.small)
                     }
-                    .animation(.easeOut(duration: 0.2), value: done)
                 }
             }
+            .frame(height: 20)
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                      alignment: .leading, spacing: 8) {
+                ForEach(Array(model.tasks.enumerated()), id: \.offset) { index, task in
+                    taskRow(task, number: index + 1)
+                }
+            }
+            .opacity(watching ? 0.55 : 1)
+            continueRow
         }
+        .padding(12)
         .frame(width: SimDesktopView.size.width, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(tint.opacity(watching ? 0.08 : 0.14)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(watching ? 0.25 : 0.8), lineWidth: 1.5))
+        .animation(.easeOut(duration: 0.2), value: done)
+        .animation(.easeOut(duration: 0.2), value: watching)
+        .animation(.easeOut(duration: 0.2), value: model.continueHint)
     }
 
-    /// Under the desktop once everything asked for is done. The page stays until the user goes on.
-    private var stepDone: some View {
-        let isTip = model.page == .tips
-        let hasNextTip = isTip && model.nextTipIndex(after: model.tipIndex) != nil
-        return HStack(spacing: 8) {
-            Label(isTip ? "You've got it" : "That's all of it", systemImage: "checkmark.circle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.green)
-            Text("Keep trying it for as long as you like.")
-                .font(.system(size: 11)).foregroundStyle(.secondary)
-            Spacer()
-            if isTip {
-                Button("Watch Preview") { model.playDemo() }.controlSize(.small)
-                if model.returnContinues { returnHint }
-                Button(hasNextTip ? "Next Tip" : "Finish") { model.goOn() }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+    private func taskRow(_ task: TourModel.Task, number: Int) -> some View {
+        let done = model.isDone(task)
+        let next = model.nextTask?.event == task.event
+        return HStack(spacing: 7) {
+            Image(systemName: done ? "checkmark.circle.fill" : next ? "\(number).circle.fill" : "\(number).circle")
+                .font(.system(size: 17))
+                .foregroundStyle(done ? Color.green : next ? Color.accentColor : Color.secondary)
+                .contentTransition(.symbolEffect(.replace))
+            ForEach(Array(task.keys.enumerated()), id: \.offset) { _, key in
+                KeyCaps(text: key, small: true).opacity(done ? 0.6 : 1)
             }
+            Text(task.text)
+                .font(.system(size: 13, weight: next ? .bold : .regular))
+                .foregroundStyle(done ? .secondary : .primary)
+                .lineLimit(1)
         }
+        .frame(height: 22)
+        .animation(.easeOut(duration: 0.2), value: done)
+        .animation(.easeOut(duration: 0.2), value: next)
     }
 
     private var desktop: some View {
@@ -261,37 +307,22 @@ struct TourView: View {
                 }
                 .animation(.easeOut(duration: 0.25), value: model.demoPlaying)
                 .animation(.easeOut(duration: 0.25), value: model.awaitingUser)
-            Group {
-                if model.isStepDone {
-                    stepDone
-                } else {
-                    HStack(spacing: 8) {
-                        Circle().fill(model.demoPlaying ? Color.red : Color.green).frame(width: 7, height: 7)
-                        Text(model.demoPlaying
-                             ? (model.page == .tips ? "Preview, press its keys to try it yourself" : "Demo, press any shortcut or click to try it yourself")
-                             : "Your turn. The desktop is pretend, your real windows stay put")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if model.page == .tips {
-                            if model.demoPlaying {
-                                Button("Stop Preview") { model.finishDemo() }
-                                    .controlSize(.small)
-                            } else {
-                                Button("Watch Preview") { model.playDemo() }
-                                    .controlSize(.small)
-                            }
-                        } else if model.demoPlaying {
-                            Button("Stop Demo") { model.finishDemo() }
-                                .controlSize(.small)
-                        } else if !model.page.demo.isEmpty {
-                            Button("Watch Demo") { model.playDemo() }
-                                .controlSize(.small)
-                        }
+            if model.page == .welcome {
+                HStack(spacing: 8) {
+                    Circle().fill(model.demoPlaying ? Color.red : Color.green).frame(width: 7, height: 7)
+                    Text(model.demoPlaying ? "Demo, press any shortcut or click to try it yourself"
+                         : "Your turn. The desktop is pretend, your real windows stay put")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if model.demoPlaying {
+                        Button("Stop Demo") { model.finishDemo() }.controlSize(.small)
+                    } else {
+                        Button("Watch Demo") { model.playDemo() }.controlSize(.small)
                     }
                 }
+                .frame(width: SimDesktopView.size.width, height: 24)
             }
-            .frame(width: SimDesktopView.size.width, height: 24)
         }
     }
 
@@ -351,9 +382,9 @@ struct TourView: View {
             }
             .padding(.trailing, 4)
             .frame(width: 300, alignment: .leading)
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 12) {
                 desktop
-                tasks
+                yourTurn
             }
         }
         .padding(24)
@@ -401,14 +432,18 @@ struct TourView: View {
 
     /// What the desktop shows once the demo hands over: it's the user's turn now, and where to start.
     private var turnPrompt: some View {
-        let next = model.currentTip?.hint ?? model.tasks.first { !model.done.contains($0.event) }?.text
-        return VStack(spacing: 6) {
+        VStack(spacing: 6) {
             Label("Your turn", systemImage: "hand.point.up.left.fill")
                 .font(.system(size: 15, weight: .bold))
             Text("This desktop is yours to try. It follows your keys and clicks.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
-            if let next {
-                (Text("Try: ") + Text(verbatim: next).bold()).font(.system(size: 12)).padding(.top, 2)
+            if let next = model.nextTask {
+                HStack(spacing: 5) {
+                    Text("Start with").font(.system(size: 12))
+                    ForEach(Array(next.keys.enumerated()), id: \.offset) { _, key in KeyCaps(text: key, small: true) }
+                    Text(next.text).font(.system(size: 13, weight: .bold))
+                }
+                .padding(.top, 2)
             }
         }
         .multilineTextAlignment(.center)
@@ -595,7 +630,10 @@ struct TourView: View {
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .frame(width: 300)
-            desktop
+            VStack(spacing: 12) {
+                desktop
+                yourTurn
+            }
         }
         .padding(24)
     }
@@ -669,13 +707,19 @@ final class TourWindowController: NSWindowController, NSWindowDelegate {
     var onKeyboardChange: ((Bool) -> Void)?
     var onClose: (() -> Void)?
 
-    private let model: TourModel
+    /// The app is going away and its windows with it, which is not the user closing the tour.
+    var isQuitting = false
+
+    let model: TourModel
+    private let progress: TourProgress
     private let taps = ModifierTapMonitor()
     private var keyMonitor: Any?
     private var superKeyWatch: AnyCancellable?
+    private var pageWatch: AnyCancellable?
 
-    init(store: PreferencesStore) {
+    init(store: PreferencesStore, progress: TourProgress = TourProgress()) {
         model = TourModel(store: store)
+        self.progress = progress
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: TourView.size),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -689,13 +733,22 @@ final class TourWindowController: NSWindowController, NSWindowDelegate {
         // The super key can change on the Setup page; the pages before it then answer to the new one.
         superKeyWatch = store.$prefs.map(\.superModifier).removeDuplicates()
             .sink { [weak self] modifier in self?.taps.modifiers = modifier.eventFlags }
+        pageWatch = model.$page.dropFirst().sink { [weak self] page in
+            // On the last page there is nothing left to come back to.
+            if page == .done { self?.finish() } else { self?.progress.note(page) }
+        }
+    }
+
+    private func finish() {
+        progress.clear()
+        onClose?()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("unsupported") }
 
-    func present() {
-        if window?.isVisible != true { model.start() }
+    func present(at page: TourPage = .welcome) {
+        if window?.isVisible != true { model.start(at: page) }
         showWindow(nil)
         if let window { OwnWindows.present(window) }
     }
@@ -722,7 +775,7 @@ final class TourWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         model.stop()
-        onClose?()
+        if !isQuitting { finish() }
     }
 
     /// Draws every page — and the demo's states along the way — into PNGs without putting anything
@@ -786,6 +839,15 @@ final class TourWindowController: NSWindowController, NSWindowDelegate {
             model.takeOver()
             model.run(.action(.declutter))
             snap("tip-done")
+        }
+        for id in ["search", "groups"] {
+            guard let index = model.tips.firstIndex(where: { $0.id == id }) else { continue }
+            model.showTip(index, scheduled: false)
+            model.finishDemo()
+            snap("tip-done-\(id)-turn")
+            model.takeOver()
+            for step in model.tips[index].preview where !model.isStepDone { model.run(step) }
+            snap("tip-done-\(id)")
         }
         model.show(.basics, scheduled: false)
         model.takeOver()

@@ -51,6 +51,10 @@ struct TourTip: Identifiable {
     struct Goal {
         let keys: String
         let event: TourEvent
+        /// What to do, for the "Your turn" card.
+        var task = ""
+        /// The keys to press for it, one cap each, where `keys` alone doesn't say.
+        var press: [String]?
     }
 
     let id: String
@@ -191,6 +195,26 @@ final class TourModel: ObservableObject {
         }
     }
 
+    /// How to go on once everything asked for is done: the keys to press in turn, and where they lead.
+    struct ContinueHint: Equatable {
+        let keys: [String]
+        let text: String
+    }
+
+    /// Nil until then, and on the pages with nothing to do. While the desktop has a use for Return, the
+    /// keys start with the way out of there.
+    var continueHint: ContinueHint? {
+        guard takesReturn, isStepDone else { return nil }
+        let text: String
+        if page == .tips {
+            text = nextTipIndex(after: tipIndex) == nil ? "to finish the tips" : "for the next tip"
+        } else {
+            guard let next = TourPage(rawValue: page.rawValue + 1) else { return nil }
+            text = "to go on to \(next.title)"
+        }
+        return ContinueHint(keys: Array(repeating: "esc", count: sim.escapesToLeave) + ["↩"], text: text)
+    }
+
     /// The next tip to do, or the next page once there is none.
     func goOn() {
         if page == .tips, let next = nextTipIndex(after: tipIndex) {
@@ -200,19 +224,37 @@ final class TourModel: ObservableObject {
         }
     }
 
-    /// What a lesson page asks the user to try.
-    var tasks: [(event: TourEvent, text: String)] {
+    /// One thing the user is asked to try: the keys to press, if any, and what they do.
+    struct Task {
+        let event: TourEvent
+        let keys: [String]
+        let text: String
+    }
+
+    /// The first thing still to do.
+    var nextTask: Task? { demoPlaying ? nil : tasks.first { !isDone($0) } }
+
+    /// A tip done before stays done when it comes up again.
+    func isDone(_ task: Task) -> Bool { isStepDone || done.contains(task.event) }
+
+    /// What a lesson page or a tip asks the user to try.
+    var tasks: [Task] {
         switch page {
         case .basics:
-            return [(.cycled, "Go to the next window with \(combo(.cycleNext))"),
-                    (.moved, "Move a window with \(combo(.moveLeft))"),
-                    (.clicked, "Click an icon in the strip")]
+            return [Task(event: .cycled, keys: [combo(.cycleNext)], text: "Go to the next window"),
+                    Task(event: .moved, keys: [combo(.moveLeft)], text: "Move the window"),
+                    Task(event: .clicked, keys: [], text: "Click an icon in the strip")]
         case .aiming:
-            return [(.aimed, "Tap \(superSymbol) on its own to aim"), (.aimedThree, "Aim three windows with ⇧]"),
-                    (.confirmed, "Focus one with ↩ or another \(superSymbol) tap")]
+            return [Task(event: .aimed, keys: [superSymbol], text: "Tap it on its own to aim"),
+                    Task(event: .aimedThree, keys: ["⇧]"], text: "Aim at three windows"),
+                    Task(event: .confirmed, keys: ["↩"], text: "Focus the aimed window")]
         case .tiling:
-            return [(.aimed, "Tap \(superSymbol) on its own to aim"), (.tiled, "Tile windows with ⇧], then \(intoArrow) and ↩"),
-                    (.reorderedTiles, "Aim, then reorder the tiles with \(superSymbol)["), (.secondLayout, "Try a second layout")]
+            return [Task(event: .aimed, keys: [superSymbol], text: "Tap it on its own to aim"),
+                    Task(event: .tiled, keys: ["⇧]", intoArrow, "↩"], text: "Tile two windows"),
+                    Task(event: .reorderedTiles, keys: [superSymbol, "\(superSymbol)["], text: "Aim and reorder them"),
+                    Task(event: .secondLayout, keys: [], text: "Tile in another layout")]
+        case .tips:
+            return currentTip?.goals.map { Task(event: $0.event, keys: $0.press ?? [$0.keys], text: $0.task) } ?? []
         default:
             return []
         }
@@ -253,8 +295,8 @@ final class TourModel: ObservableObject {
         let launcher = prefs.launcher.title
         var tips = [
             TourTip(id: "workspaces", symbol: "square.grid.3x3", title: "Workspaces",
-                    goals: [.init(keys: "\(combo(.space1))…9", event: .switchedSpace), .init(keys: "\(combo(.moveToSpace1))…9", event: .movedToSpace),
-                            .init(keys: combo(.goToEmptySpace), event: .wentToEmptySpace)],
+                    goals: [.init(keys: "\(combo(.space1))…9", event: .switchedSpace, task: "Go to workspace 2", press: [combo(.space2)]), .init(keys: "\(combo(.moveToSpace1))…9", event: .movedToSpace, task: "Take the window to workspace 1", press: [combo(.moveToSpace1)]),
+                            .init(keys: combo(.goToEmptySpace), event: .wentToEmptySpace, task: "Find an empty workspace")],
                     text: "\(combo(.space1))…9 go to workspace N; \(combo(.moveToSpace1))…9 take the window along. \(combo(.goToEmptySpace)) finds an empty one.",
                     hint: "\(combo(.space2)), \(combo(.moveToSpace1)) and \(combo(.goToEmptySpace))",
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail], spaces: [3: 2, 4: 2], spaceCount: 3),
@@ -262,27 +304,27 @@ final class TourModel: ObservableObject {
                               .wait(0.9), .action(.moveToSpace2), .wait(1.5), .action(.goToEmptySpace), .wait(1.4),
                               .action(.space1), .wait(1.2)]),
             TourTip(id: "search", symbol: "magnifyingglass", title: "Search",
-                    goals: [.init(keys: combo(.search), event: .searched)],
+                    goals: [.init(keys: combo(.search), event: .searched, task: "Open the search")],
                     text: "Find any window by typing part of its name; ↩ goes there.",
                     hint: "\(combo(.search)) to open the search",
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail, .music]),
                     preview: [.wait(0.8), .action(.search), .wait(0.8), .type("t"), .wait(0.35), .type("e"), .wait(0.35),
                               .type("r"), .wait(1.1), .key(.enter), .wait(1.6)]),
             TourTip(id: "launcher", symbol: "sparkle.magnifyingglass", title: "Launcher",
-                    goals: [.init(keys: combo(.openLauncher), event: .launched), .init(keys: "\(superKey) \(superKey)", event: .doubleTapped)],
+                    goals: [.init(keys: combo(.openLauncher), event: .launched, task: "Open \(launcher)"), .init(keys: "\(superKey) \(superKey)", event: .doubleTapped, task: "Tap it twice, quickly", press: [superKey, superKey])],
                     text: "\(combo(.openLauncher)) opens \(launcher). Two quick taps of \(superKey): \(prefs.superDoubleTapAction?.title.lowercased() ?? "focus the aimed window").",
                     hint: "\(combo(.openLauncher)), then tap \(superKey) twice",
                     setup: SimSetup(windows: [.safari, .notes, .terminal]),
                     preview: [.wait(0.8), .action(.openLauncher), .wait(2.3), .superTap, .wait(0.15), .superTap, .wait(2.3)]),
             TourTip(id: "maximize", symbol: "arrow.up.left.and.arrow.down.right", title: "Maximize",
-                    goals: [.init(keys: combo(.maximizeWindow), event: .maximized)],
+                    goals: [.init(keys: combo(.maximizeWindow), event: .maximized, task: "Fill the screen")],
                     text: "\(combo(.maximizeWindow)) fills the screen beside the strip, and the window stays that size. A tiled window leaves its layout.",
                     hint: combo(.maximizeWindow),
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail]),
                     preview: [.wait(0.8), .action(.maximizeWindow), .wait(1.6), .action(.cycleNext), .wait(1.2),
                               .action(.maximizeWindow), .wait(1.6)]),
             TourTip(id: "fullscreen", symbol: "arrow.up.backward.and.arrow.down.forward.square", title: "Fullscreen",
-                    goals: [.init(keys: combo(.toggleMaximize), event: .fullscreened), .init(keys: "\(combo(.toggleMaximize)) again", event: .restored)],
+                    goals: [.init(keys: combo(.toggleMaximize), event: .fullscreened, task: "Go fullscreen"), .init(keys: "\(combo(.toggleMaximize)) again", event: .restored, task: "Put the window back", press: [combo(.toggleMaximize)])],
                     text: "\(combo(.toggleMaximize)) is a visit, not a new size. The window goes fullscreen over its layout; \(combo(.toggleMaximize)) again puts it back exactly where it was, the layout untouched.",
                     hint: "\(combo(.toggleMaximize)) to go fullscreen, then \(combo(.toggleMaximize)) again to come back",
                     setup: SimSetup(windows: [.safari, .notes, .terminal],
@@ -290,34 +332,34 @@ final class TourModel: ObservableObject {
                     preview: [.wait(1), .action(.toggleMaximize), .wait(1.8), .action(.toggleMaximize), .wait(1.4), .action(.cycleNext),
                               .wait(1), .action(.toggleMaximize), .wait(1.8), .action(.toggleMaximize), .wait(1.4)]),
             TourTip(id: "close", symbol: "xmark.square", title: "Close windows",
-                    goals: [.init(keys: combo(.closeWindow), event: .closed), .init(keys: "Q while aiming", event: .closedWhileAiming)],
+                    goals: [.init(keys: combo(.closeWindow), event: .closed, task: "Close the window"), .init(keys: "Q while aiming", event: .closedWhileAiming, task: "Aim and close", press: [superKey, "Q"])],
                     text: "\(combo(.closeWindow)) closes the selected window and hands the selection to the next one. While aiming, Q alone closes the aimed window.",
                     hint: "\(combo(.closeWindow)), then tap \(superKey), aim and press Q",
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail]),
                     preview: [.wait(0.8), .action(.closeWindow), .wait(1.4), .superTap, .wait(0.7), .key(.next), .wait(0.7),
                               .bareAction(.closeWindow), .wait(1.6)]),
             TourTip(id: "declutter", symbol: "rectangle.3.group", title: "Declutter",
-                    goals: [.init(keys: combo(.declutter), event: .decluttered)],
+                    goals: [.init(keys: combo(.declutter), event: .decluttered, task: "Bring every window into view")],
                     text: "Every window in view at once, none on top of another, resized as little as possible.",
                     hint: combo(.declutter),
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail]),
                     preview: [.wait(1), .action(.declutter), .wait(2.6)]),
             TourTip(id: "capture", symbol: "camera.viewfinder", title: "Picture or video",
-                    goals: [.init(keys: combo(.screenshotWindow), event: .pictured), .init(keys: combo(.toggleRecording), event: .videoSaved)],
+                    goals: [.init(keys: combo(.screenshotWindow), event: .pictured, task: "Take a picture"), .init(keys: combo(.toggleRecording), event: .videoSaved, task: "Start a video, again to stop")],
                     text: "\(combo(.screenshotWindow)) takes a picture, \(combo(.toggleRecording)) starts and stops a video, of the one window, not the screen.",
                     hint: "\(combo(.screenshotWindow)), then \(combo(.toggleRecording)) to start and stop",
                     setup: SimSetup(windows: [.safari, .notes, .terminal]),
                     preview: [.wait(0.8), .action(.screenshotWindow), .wait(1.5), .action(.toggleRecording), .wait(2.4),
                               .action(.toggleRecording), .wait(1.5)]),
             TourTip(id: "invisible", symbol: "eye.slash", title: "Invisible strip",
-                    goals: [.init(keys: combo(.toggleInvisibleStrip), event: .hidStrip), .init(keys: superKey, event: .peekedStrip)],
+                    goals: [.init(keys: combo(.toggleInvisibleStrip), event: .hidStrip, task: "Hide the strip"), .init(keys: superKey, event: .peekedStrip, task: "Tap it to see the strip")],
                     text: "Hide the strip and get its room back; it shows up again whenever aiming mode opens.",
                     hint: "\(combo(.toggleInvisibleStrip)), then tap \(superKey) to see the strip",
                     setup: SimSetup(windows: [.safari, .notes, .terminal]),
                     preview: [.wait(0.8), .action(.toggleInvisibleStrip), .wait(1.4), .superTap, .wait(1.3), .key(.cancel),
                               .wait(1), .action(.toggleInvisibleStrip), .wait(1.3)]),
             TourTip(id: "marks", symbol: "bookmark", title: "Bind a window to a key",
-                    goals: [.init(keys: "\(combo(.bindWindowKey)) 1", event: .boundKey), .init(keys: "\(combo(.jumpToKey)) 1", event: .jumpedToKey)],
+                    goals: [.init(keys: "\(combo(.bindWindowKey)) 1", event: .boundKey, task: "Bind the window to 1", press: [combo(.bindWindowKey), "1"]), .init(keys: "\(combo(.jumpToKey)) 1", event: .jumpedToKey, task: "Jump back to it", press: [combo(.jumpToKey), "1"])],
                     text: "\(combo(.bindWindowKey)), then any key, binds the window to that key; \(combo(.jumpToKey)), then the key, jumps back to it from anywhere. \(combo(.bindAppKey)) binds the whole app instead.",
                     hint: "\(combo(.bindWindowKey)) then 1, go to another window, then \(combo(.jumpToKey)) then 1",
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail]),
@@ -325,7 +367,7 @@ final class TourModel: ObservableObject {
                               .wait(0.7), .action(.cycleNext), .wait(1), .action(.jumpToKey), .wait(1.2), .press(kVK_ANSI_1),
                               .wait(1.8)]),
             TourTip(id: "drag", symbol: "hand.draw", title: "Drag and drop",
-                    goals: [.init(keys: "Drag an icon", event: .dropped)],
+                    goals: [.init(keys: "Drag an icon", event: .dropped, task: "Drag an icon along the strip", press: [])],
                     text: "Drag an icon along the strip to reorder the queue.",
                     hint: "Drag an icon along the strip",
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail]),
@@ -333,8 +375,8 @@ final class TourModel: ObservableObject {
                               .dragStep(-1), .wait(0.45), .dragStep(-1), .wait(0.45), .dragStep(-1), .wait(0.6), .drop,
                               .wait(0.8), .pointer(nil), .wait(1)]),
             TourTip(id: "groups", symbol: "square.stack.3d.up", title: "Groups",
-                    goals: [.init(keys: "\(superKey) ⇧] G", event: .grouped), .init(keys: combo(.toggleGroupLock), event: .locked),
-                            .init(keys: combo(.cycleNext), event: .cycledLocked)],
+                    goals: [.init(keys: "\(superKey) ⇧] G", event: .grouped, task: "Group two windows", press: [superKey, "⇧]", "G"]), .init(keys: combo(.toggleGroupLock), event: .locked, task: "Lock cycling to the group"),
+                            .init(keys: combo(.cycleNext), event: .cycledLocked, task: "Go through the group")],
                     text: "Tap \(superKey), aim at two or more windows with ⇧], then G: they share one place in the strip and open in a strip of their own. \(combo(.toggleGroupLock)) locks cycling to the group (and unlocks it); \(combo(.toggleGroup)) ungroups.",
                     hint: "tap \(superKey), ⇧], G, then \(combo(.toggleGroupLock)) and \(combo(.cycleNext))",
                     setup: SimSetup(windows: [.safari, .notes, .terminal, .mail, .music]),
@@ -344,7 +386,7 @@ final class TourModel: ObservableObject {
         ]
         if prefs.multiMonitorMode {
             tips.insert(TourTip(id: "monitors", symbol: "display.2", title: "Monitors",
-                                goals: [.init(keys: combo(.focusNextMonitor), event: .switchedMonitor), .init(keys: combo(.moveToNextMonitor), event: .movedToMonitor)],
+                                goals: [.init(keys: combo(.focusNextMonitor), event: .switchedMonitor, task: "Go to the next monitor"), .init(keys: combo(.moveToNextMonitor), event: .movedToMonitor, task: "Take the window along")],
                                 text: "Each monitor has its own strip. \(combo(.focusNextMonitor)) goes to the next monitor, \(combo(.moveToNextMonitor)) takes the window along; \(combo(.focusMonitor1))…4 go to monitor N.",
                                 hint: "\(combo(.focusNextMonitor)), then \(combo(.moveToNextMonitor))",
                                 setup: SimSetup(windows: [.safari, .notes, .terminal, .mail], monitors: [3: 1, 4: 1], monitorCount: 2),

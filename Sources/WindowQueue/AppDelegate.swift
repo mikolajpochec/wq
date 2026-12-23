@@ -531,14 +531,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // A new user meets the tour, which asks for Accessibility in its own words; the system's
         // prompt on top of it would only be a second dialog saying less.
-        let firstRun = !store.prefs.onboardingCompleted
-        if firstRun {
-            showTour()
-        } else if !ShowcasedFeature.unseen(in: store.prefs.seenNewFeatures).isEmpty {
+        // One cut short by a restart, as when Screen Recording is granted, goes on where it was.
+        let tourPage = TourProgress().pageAtLaunch(completed: store.prefs.onboardingCompleted)
+        let unseen = ShowcasedFeature.unseen(in: store.prefs.seenNewFeatures)
+            .filter(ShowcasedFeature.new(in: UpdateChecker.currentVersion).contains)
+        if let tourPage {
+            openTour(at: tourPage)
+        } else if !unseen.isEmpty {
             // Someone updating from an older version: the new features they haven't seen yet.
-            showWhatsNew(ShowcasedFeature.unseen(in: store.prefs.seenNewFeatures))
+            showWhatsNew(unseen)
         }
-        permissions.requestAndWait(prompt: !firstRun) { [weak self] in
+        permissions.requestAndWait(prompt: tourPage == nil) { [weak self] in
             guard let self else { return }
             Diagnostics.note("accessibility granted, starting enumeration")
             self.accessGranted = true
@@ -632,6 +635,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A recording still running is finished first, or its file cannot be played.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        tour?.isQuitting = true
+        if SettingsRelaunch.isAskedFor(by: SettingsRelaunch.quitSenderPath) { SettingsRelaunch.prepare() }
         guard ScreenCapture.shared.isUnfinished else { return .terminateNow }
         finishRecording { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -4423,7 +4428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tour":
             showTour()
         case "whats-new":
-            // Every showcased feature, seen or not, for trying the window out.
+            // Every showcased feature, seen or not, new or not, for trying the window out.
             showWhatsNew(ShowcasedFeature.allCases)
         case "reset-whats-new":
             // As if updating from a version before these features: the window comes at next launch.
@@ -4456,8 +4461,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .target = self
         menu.addItem(withTitle: "Show the Tour…", action: #selector(showTour), keyEquivalent: "")
             .target = self
-        menu.addItem(withTitle: "What's New…", action: #selector(showAllWhatsNew), keyEquivalent: "")
-            .target = self
+        if !ShowcasedFeature.new(in: UpdateChecker.currentVersion).isEmpty {
+            menu.addItem(withTitle: "What's New…", action: #selector(showAllWhatsNew), keyEquivalent: "")
+                .target = self
+        }
         menu.addItem(withTitle: "Sort queue by workspace", action: #selector(sortByWorkspace),
                      keyEquivalent: "s")
             .target = self
@@ -4501,7 +4508,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The welcome tour: a pretend desktop to watch and try everything in, then the few settings
     /// that matter most. Closing it, finished or not, counts as having seen it.
-    @objc private func showTour() {
+    @objc private func showTour() { openTour(at: .welcome) }
+
+    private func openTour(at page: TourPage) {
         if tour == nil {
             let tour = TourWindowController(store: store)
             tour.onKeyboardChange = { [weak self] hasKeyboard in
@@ -4515,11 +4524,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.tour = tour
         }
-        tour?.present()
+        tour?.present(at: page)
     }
 
     @objc private func showAllWhatsNew() {
-        showWhatsNew(ShowcasedFeature.allCases)
+        showWhatsNew(ShowcasedFeature.new(in: UpdateChecker.currentVersion))
     }
 
     /// The new features, one at a time on the tour's pretend desktop. Closing it counts them as seen.

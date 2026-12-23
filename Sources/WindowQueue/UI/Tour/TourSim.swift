@@ -394,7 +394,13 @@ final class TourSim: ObservableObject {
     // MARK: - Keys
 
     /// Return means something here: it picks, focuses or tiles, or is the key being bound.
-    var usesReturn: Bool { aiming || searchOpen || markCapture != nil }
+    var usesReturn: Bool { escapesToLeave > 0 }
+
+    /// How many times esc has to be pressed before Return is free again. The layouts lead back to the aim.
+    var escapesToLeave: Int {
+        if markCapture != nil || searchOpen { return 1 }
+        return aiming ? (menuFocused ? 2 : 1) : 0
+    }
 
     /// Takes a key press the way WindowQueue would. Returns whether it meant something here.
     @discardableResult
