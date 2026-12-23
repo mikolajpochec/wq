@@ -66,7 +66,7 @@ always-on-top strip showing that list, and workspace switching by number.
   windows, getting as close as they can when there isn't room. Tiled windows always cover the whole
   screen: when all of them prefer less, they grow in proportion. You can still resize the window by hand.
   It lasts until the window closes; under **All … Windows** it goes for every window of the app and is
-  remembered. (A test feature.)
+  remembered.
 - Fullscreening a window (`⌥F`, again to restore) also focuses the queue on it: it moves to the front of
   its workspace, the workspace's other windows are tinted blue in the strip, and cycling skips them
   until the window is restored, which puts the order back. Off in Settings › Tiling.

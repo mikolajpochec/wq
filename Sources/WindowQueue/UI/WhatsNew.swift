@@ -15,7 +15,7 @@ extension ShowcasedFeature {
     var title: String {
         switch self {
         case .monitorBrackets: return "Step between monitors"
-        case .preferredSize: return "Preferred window sizes (test feature)"
+        case .preferredSize: return "Preferred window sizes"
         }
     }
 

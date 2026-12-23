@@ -71,7 +71,7 @@ to see what is in it, or lock it and cycling stays inside until you are done.
 - **Window finder** (<kbd>⌥</kbd> <kbd>Space</kbd>) that takes you to a window when you type part of its name.
 - **Declutter** (<kbd>⌥</kbd> <kbd>D</kbd>) that brings every window into view, none on top of another, resized as little as possible.
 - **Bound keys** that jump straight to a window or an app.
-- **Preferred sizes** (test feature) that keep a window's width, height or ratio when tiled.
+- **Preferred sizes** that keep a window's width, height or ratio when tiled.
 - **Fullscreen and maximize** that keep clear of the strip.
 - **Multiple monitors**, each with its own strip.
 - **Focus follows the mouse**, if you like it that way.
