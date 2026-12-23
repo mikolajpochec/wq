@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.2 (2026-12-24)
+
+**Welcome tour**
+
+- **It shows clearly what to do.** Each page and tip has a "Your turn" card right under the pretend desktop, with the keys to press, the next step marked and each one ticked once done.
+- **It says how to go on.** As soon as everything on the card is done, "Press ↩" shows under it, with where it leads. When the search or aiming mode is still open and needs ↩ itself, it tells you to press Esc first.
+- **It survives a restart.** If WindowQueue quits while the tour is open, the tour goes on from the same page the next time it starts.
+
+**Also**
+
+- **WindowQueue comes back after you grant Screen Recording.** When macOS quits it to apply the permission, it now opens again by itself.
+- **What's New shows only what is new.** A feature is in the What's New window for as long as you are on the minor version that brought it, so 1.7 no longer presents what came in 1.6. With nothing new, the menu bar item is gone too.
+
 ## 1.7.1 (2026-12-23)
 
 **Selection and focus**
