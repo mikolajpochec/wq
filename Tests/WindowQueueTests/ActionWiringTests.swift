@@ -29,6 +29,29 @@ final class ActionWiringTests: XCTestCase {
         XCTAssertEqual(app.model.windows.filter(app.model.isCovered).map(\.id), [])
     }
 
+    /// Chrome's profile is picked with a click, which is not going elsewhere. The browser's window comes after it.
+    func testAClickInTheLaunchedWindowKeepsTheLaunchGoing() throws {
+        let app = app([window(a), window(b)], selected: b)
+        app.noteLaunch()
+        let launch = try XCTUnwrap(app.pendingLaunches.launches.first)
+        app.noteServed(window(b), by: launch, shown: ["main": 10])
+        app.clickedElsewhere()
+        app.clickedElsewhere()
+        let found = app.replacement(for: window(c, space: 20))
+        XCTAssertEqual(found?.replaced, b)
+        XCTAssertEqual(found?.launch.shown, ["main": 10])
+        XCTAssertEqual(found?.launch.picks, app.choicesMade, "so it goes to where the first one was")
+    }
+
+    func testAShortcutAfterTheLaunchedWindowEndsTheLaunch() throws {
+        let app = app([window(a), window(b)], selected: b)
+        app.noteLaunch()
+        let launch = try XCTUnwrap(app.pendingLaunches.launches.first)
+        app.noteServed(window(b), by: launch, shown: ["main": 10])
+        app.noteLaunch()
+        XCTAssertNil(app.replacement(for: window(c, space: 20)))
+    }
+
     func testTilingOthersLeavesFullscreenAlone() {
         let app = app([window(a), window(b), window(c)], selected: a)
         app.model.beginFocus(on: a)
@@ -121,6 +144,51 @@ final class ActionWiringTests: XCTestCase {
         app.endAiming(commit: false)
         XCTAssertEqual(app.frontFollows, 1)
         XCTAssertFalse(app.isFollowDue)
+    }
+
+    /// The keyboard stays where it was, so the selection does too: super+Q would close the other one.
+    func testGroupingFromAimingKeepsTheSelection() {
+        let app = app([window(a), window(b), window(c)], selected: a)
+        app.model.beginAiming()
+        app.model.moveAim(by: 1)
+        app.model.extendAim(by: 1)
+        app.perform(.toggleGroup)
+        XCTAssertNil(app.model.aimingID)
+        XCTAssertEqual(app.model.groups.map(\.ids), [[b, c]])
+        XCTAssertEqual(app.model.selectedID, a)
+        XCTAssertNil(app.model.openGroupID)
+    }
+
+    /// The selected window may be any of those grouped, and its group is the open one.
+    func testGroupingTheSelectedWindowOpensItsGroup() {
+        let app = app([window(a), window(b), window(c)], selected: c)
+        app.model.beginAiming()
+        app.model.extendAim(by: -1)
+        app.perform(.toggleGroup)
+        XCTAssertEqual(app.model.groups.map(\.ids), [[b, c]])
+        XCTAssertEqual(app.model.selectedID, c)
+        XCTAssertEqual(app.model.openGroupID, app.model.groups.first?.id)
+    }
+
+    func testSendingAnAimedWindowToAnEndKeepsTheSelection() {
+        for (action, order) in [(.moveToStart, [b, a, c]), (.moveToEnd, [a, c, b])] as [(HotkeyAction, [CGWindowID])] {
+            let app = app([window(a), window(b), window(c)], selected: a)
+            app.model.beginAiming()
+            app.model.moveAim(by: 1)
+            app.perform(action)
+            XCTAssertNil(app.model.aimingID)
+            XCTAssertEqual(app.model.windows.map(\.id), order)
+            XCTAssertEqual(app.model.selectedID, a)
+        }
+    }
+
+    func testSendingTheSelectedWindowToAnEndStillWorks() {
+        let app = app([window(a), window(b), window(c)], selected: b)
+        app.perform(.moveToEnd)
+        XCTAssertEqual(app.model.windows.map(\.id), [a, c, b])
+        app.perform(.moveToStart)
+        XCTAssertEqual(app.model.windows.map(\.id), [b, a, c])
+        XCTAssertEqual(app.model.selectedID, b)
     }
 
     func testAKeyStillOnItsWayDoesNotReopenAiming() {

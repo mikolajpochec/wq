@@ -620,6 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// notice then, so it is asked for.
     func clickedElsewhere() {
         picks += 1
+        clicks += 1
         // Whatever is clicked may lead to another desktop, a Dock icon for one.
         holdSpace = nil
         enumerator?.endMonitorHold()
@@ -724,14 +725,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             endAiming(commit: true)
-        } else if let action = store.prefs.superDoubleTapAction, model.visibleWindows.isEmpty,
+        } else if let action = store.prefs.superDoubleTapAction, model.isNothingToAimAt,
                   time.timeIntervalSince(emptyTapAt) < Self.doubleTapInterval {
             // With nothing on the workspace the first tap opened no mode, but two quick taps are
             // still the double tap.
             emptyTapAt = .distantPast
             perform(action)
         } else {
-            if model.visibleWindows.isEmpty { emptyTapAt = time }
+            if model.isNothingToAimAt { emptyTapAt = time }
             beginAiming(at: time)
         }
     }
@@ -769,7 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         endKeyPrompt()
         aimingOpenedAt = time
         aimStartedWithPointer = fromPointer
-        guard !model.visibleWindows.isEmpty else {
+        guard !model.isNothingToAimAt else {
             Diagnostics.note("aiming: nothing to aim at")
             return
         }
@@ -1816,6 +1817,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Carbon consumes the key event, so the tap detector never sees what interrupted it.
         modifierTaps.cancel()
 
+        if action.isBlockedOnTheWay, let headed = model.headedSpaceID, !SpacesBridge.shared.isShowing(headed) {
+            Diagnostics.note("\(action.rawValue): still on the way to space \(headed)")
+            return
+        }
+
         if model.aimingID == nil,
            action.waitsForArrival(isRecording: ScreenCapture.shared.isRecording, isGroupLocked: model.lockedGroupID != nil),
            heldActions.hold(closes: action == .closeWindow, { [weak self] in self?.perform(action) }) { return }
@@ -1908,12 +1914,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 // One window aimed at: the action is about that one, not about whatever happens to
-                // be focused, so the aim becomes the selection before the mode ends. One that is going
-                // away does not, or its neighbour would take the keyboard from the window in use.
+                // be focused, so the aim becomes the selection before the mode ends. Not for an action
+                // that leaves the keyboard where it is: the next close would go to the aimed window.
                 let aimed = model.aimedWindows.first
                 endAiming(commit: false)
                 guard let aimed else { return }
-                guard action.selectsAimed else { return action == .closeWindow ? close(aimed) : minimize(aimed) }
+                guard action.selectsAimed else {
+                    switch action {
+                    case .closeWindow: close(aimed)
+                    case .moveToStart: model.moveToStart(aimed.id)
+                    case .moveToEnd: model.moveToEnd(aimed.id)
+                    default: minimize(aimed)
+                    }
+                    return
+                }
                 model.select(id: aimed.id, announce: false)
             default:
                 endAiming(commit: false)
@@ -2606,11 +2620,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The desktop the user last set out for, by switching to it or to a window there.
     private(set) var headedSpace: UInt64?
+    private var headingEnd: DispatchWorkItem?
 
     /// The user goes to a desktop. A window being carried to another one, and cycle steps waiting for
     /// another one, are not to take them there.
     func leaves(for space: UInt64) {
         headedSpace = space
+        model.head(for: space, frontToBack: WindowTiler.frontToBackIDs())
+        // Past the slide and a retry of it, the strip goes back to what is on show.
+        headingEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in self?.model.endHeading(for: space) }
+        headingEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: end)
         WindowDragMover.userGoes(to: space)
         guard let steps = pendingCycleTarget, steps != space else { return }
         pendingCycle = 0
@@ -2794,7 +2815,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             endAiming(commit: false)
             guard let group = model.makeGroup(aimed.map(\.id)) else { return }
-            model.select(id: aimed[0].id, announce: false)
+            // The selection stays with the keyboard, and opens the group if it is in it.
+            if let selected = model.selectedID, group.ids.contains(selected) { model.select(id: selected, announce: false) }
             announceGroup("Grouped \(aimed.count) windows as group \(group.id)")
             return
         }
@@ -3738,7 +3760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Launching onto the monitor worked on
 
-    private var pendingLaunches = PendingLaunches()
+    private(set) var pendingLaunches = PendingLaunches()
 
     /// When the selection last went to another window.
     private var selectionChangedAt = Date.distantPast
@@ -3769,7 +3791,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Gives a launched window the keyboard and the selection. It is fronted at once and selected
     /// as soon as the queue lists it, which takes an enumeration.
-    private func bringUpLaunched(_ window: ManagedWindow, launchedAt: Date, focus launch: LaunchFocus.Launch) {
+    /// - Parameter screen: the one it was taken to.
+    private func bringUpLaunched(_ window: ManagedWindow, for target: PendingLaunches.Launch, on screen: NSScreen) {
+        let launchedAt = target.at, launch = target.focus
         let arrived = Date()
         let launchDate = NSRunningApplication(processIdentifier: window.pid)?.launchDate
         var fronted = false
@@ -3793,11 +3817,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if var listed = model.windows.first(where: { $0.id == window.id }) {
                     // The enumeration may have read its desktop before it was moved to this one.
                     listed.spaceID = SpacesBridge.shared.allSpaces(forWindow: window.id).first ?? listed.spaceID
+                    // Not known at its creation, or its app put it there since. Going to it would take the user along.
+                    listed.spaceID = bringToUsersWorkspace(listed, for: target, on: screen) ?? listed.spaceID
                     Diagnostics.note("bring up launched \(window.appName) id=\(window.id)")
                     model.select(id: listed.id, announce: false)
                     focus(listed)
                     // Our own doing, not the user going elsewhere while another is waited for.
                     pendingLaunches.broughtUp(listed.id, picks: picks + spaceRequest)
+                    var shown = SpacesBridge.shared.shownSpaceByDisplay
+                    if let space = listed.spaceID, let display = SpacesBridge.displayUUID(of: screen) { shown[display] = space }
+                    noteServed(listed, by: target, shown: shown)
                     return
                 }
                 if !fronted {
@@ -3815,11 +3844,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         look()
     }
 
+    /// Brings a launched window that opened on another workspace of that screen to the one the user is on.
+    /// - Returns: that workspace, if the window is there now.
+    private func bringToUsersWorkspace(_ window: ManagedWindow, for target: PendingLaunches.Launch, on screen: NSScreen) -> UInt64? {
+        let bridge = SpacesBridge.shared, spaces = bridge.allSpaces(forWindow: window.id)
+        // One on every workspace is on the user's too.
+        guard spaces.count == 1, spaceMover.isAvailable, let display = SpacesBridge.displayUUID(of: screen) else { return nil }
+        let own = bridge.userSpaceIDs(onDisplay: display)
+        guard let home = LaunchPlacement.home(opened: spaces[0], before: target.shown, now: bridge.shownSpaceByDisplay, target: display,
+                                              hasMovedOn: target.picks != picks + spaceRequest, heading: SpaceSwitcher.destination,
+                                              desktops: own.isEmpty ? Set(bridge.userSpaceIDs) : own) else { return nil }
+        var moving = window
+        moving.spaceID = spaces[0]
+        let arrived = !spaceMover.move([moving], to: home, queue: model.windows).arrived.isEmpty
+        Diagnostics.note("launched \(window.appName) id=\(window.id) opened on space \(spaces[0]), "
+                         + (arrived ? "brought to \(home)" : "could not be brought to \(home)"))
+        return arrived ? home : nil
+    }
+
     /// An app made a window while a launch is pending: it is taken to the monitor worked on right
     /// away, before it has been drawn for long where macOS put it. If it cannot be read yet, the
     /// enumeration's arrival path tries again.
     private func launchedWindowCreated(_ element: AXUIElement, id: CGWindowID, pid: pid_t) {
-        guard pendingLaunches.isAwaiting(at: Date()), pid != getpid() else { return }
+        guard pid != getpid(), pendingLaunches.isAwaiting(at: Date())
+                || pendingLaunches.isFollowed(by: pid) else { return }
         let app = NSRunningApplication(processIdentifier: pid)
         let window = ManagedWindow(id: id, element: element, pid: pid,
                                    appName: app?.localizedName ?? "pid \(pid)",
@@ -3835,15 +3883,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func placeLaunched(_ arrival: ManagedWindow, attempt: Int, early: Bool) {
-        guard pendingLaunches.isAwaiting(at: Date()) else { return }
-        var window = arrival
-        guard let target = pendingLaunches.match(.init(
-            windowID: window.id, appStarted: NSRunningApplication(processIdentifier: window.pid)?.launchDate,
-            selectedID: model.selectedID, selectionChangedAt: selectionChangedAt, picks: picks + spaceRequest, now: Date()))
-        else {
-            Diagnostics.note("window \(window.id) of \(window.appName) is not a launch's; left where it is")
+        guard pendingLaunches.isAwaiting(at: Date()) else {
+            placeReplacement(arrival)
             return
         }
+        guard let target = pendingLaunches.match(.init(
+            windowID: arrival.id, appStarted: NSRunningApplication(processIdentifier: arrival.pid)?.launchDate,
+            selectedID: model.selectedID, selectionChangedAt: selectionChangedAt, picks: picks + spaceRequest, now: Date()))
+        else {
+            Diagnostics.note("window \(arrival.id) of \(arrival.appName) is not a launch's; left where it is")
+            return
+        }
+        placeLaunched(arrival, for: target, attempt: attempt, early: early)
+    }
+
+    /// The user's choices of a window or workspace so far.
+    var choicesMade: Int { picks + spaceRequest }
+    /// How many of those were clicks in other apps, which can as well be in the window just launched.
+    private var clicks = 0
+
+    /// A launched window has been brought up.
+    func noteServed(_ window: ManagedWindow, by launch: PendingLaunches.Launch, shown: [String: UInt64]) {
+        pendingLaunches.served(by: window.id, pid: window.pid, launch: launch, shown: shown, picks: choicesMade - clicks, at: Date())
+    }
+
+    func replacement(for window: ManagedWindow) -> (replaced: CGWindowID, launch: PendingLaunches.Launch)? {
+        guard var found = pendingLaunches.replacement(window.id, pid: window.pid, selectedPID: model.selectedWindow?.pid,
+                                                      picks: choicesMade - clicks, now: Date()) else { return nil }
+        // Nothing the user did up to now was going elsewhere.
+        found.launch.picks = choicesMade
+        return found
+    }
+
+    /// The window that opens in place of the one a launch opened goes where that one was. The app can make
+    /// it a moment before closing the first.
+    private func placeReplacement(_ window: ManagedWindow, since start: Date = Date()) {
+        guard pendingLaunches.isFollowed(by: window.pid) else { return }
+        guard let found = replacement(for: window) else {
+            Diagnostics.note("window \(window.id) of \(window.appName) does not go on with the launch "
+                             + "(selected \(model.selectedID.map(String.init) ?? "none"), choices \(choicesMade), clicks \(clicks))")
+            return
+        }
+        guard Date().timeIntervalSince(start) < 5 else {
+            Diagnostics.note("window \(window.id) of \(window.appName) opened beside the launched \(found.replaced); left where it is")
+            return
+        }
+        guard isGone(found.replaced), WindowTiler.serverFrame(of: window.id) != nil else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.placeReplacement(window, since: start)
+            }
+            return
+        }
+        pendingLaunches.endFollowing()
+        Diagnostics.note("window \(window.id) of \(window.appName) is in place of the launched \(found.replaced)")
+        placeLaunched(window, for: found.launch, attempt: 0, early: false)
+    }
+
+    /// Closed, or hidden by its app, rather than on a desktop that is not on show.
+    private func isGone(_ id: CGWindowID) -> Bool {
+        guard WindowTiler.serverFrame(of: id) != nil else { return true }
+        guard !WindowTiler.onScreenWindowIDs().contains(id) else { return false }
+        return SpacesBridge.shared.allSpaces(forWindow: id).allSatisfy(SpacesBridge.shared.isShowing)
+    }
+
+    private func placeLaunched(_ arrival: ManagedWindow, for target: PendingLaunches.Launch, attempt: Int, early: Bool) {
+        var window = arrival
+        let isWaitedFor = pendingLaunches.launches.contains { $0.id == target.id }
         window.element = window.element ?? WindowSpaceMover.element(for: window)
         guard window.element != nil,
               let frame = WindowTiler.frame(of: window) ?? WindowTiler.serverFrame(of: window.id),
@@ -3855,7 +3960,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // A window just made may not answer yet; give it a moment once.
             if attempt == 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.placeLaunched([window], attempt: 1)
+                    // Another look may have placed one waited for by then.
+                    if isWaitedFor {
+                        self?.placeLaunched([window], attempt: 1)
+                    } else {
+                        self?.placeLaunched(window, for: target, attempt: 1, early: false)
+                    }
                 }
             } else {
                 pendingLaunches.remove(target.id)
@@ -3883,8 +3993,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.move(window, from: now, to: screen)
             }
         }
+        if source == screen { _ = bringToUsersWorkspace(window, for: target, on: screen) }
         if !restore.isEmpty { restoreDesktops(restore, keeping: window) }
-        bringUpLaunched(window, launchedAt: target.at, focus: target.focus)
+        bringUpLaunched(window, for: target, on: screen)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.enumerator?.refresh()
         }

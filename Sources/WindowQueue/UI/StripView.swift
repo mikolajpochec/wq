@@ -178,7 +178,7 @@ struct StripView: View {
         }
         .animation(prefs.animation(.stripLayout, StripMetrics.layoutAnimation), value: previewLayout.elements.map(\.id))
         .onChange(of: onDraw == nil ? [] : orderedWindows.map(\.id)) { _, order in onDraw?(order) }
-        .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.11)), value: model.selectedID)
+        .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.11)), value: model.stripSelectedID)
         .animation(prefs.animation(.stripLayout, .easeOut(duration: 0.14)), value: model.maximizedID)
         .animation(prefs.animation(.stripLayout, StripMetrics.layoutAnimation), value: collapsedIDs)
         .padding(StripMetrics.padding)
@@ -451,7 +451,7 @@ struct StripView: View {
     /// is open — its windows are listed in the panel beside the strip.
     private func groupTile(id: Int, windows: [ManagedWindow]) -> some View {
         let isOpen = model.openGroupID == id
-        let holdsSelection = windows.contains { $0.id == model.selectedID }
+        let holdsSelection = windows.contains { $0.id == model.stripSelectedID }
         let tint = marks.groupTint(id)
         let selection = tint?.color ?? .accentColor
         return ZStack {
@@ -564,7 +564,7 @@ struct StripView: View {
         let covered = max(ordered.count - 1, 0)
         // The aim can be on the fullscreen window, which this tile is all there is to see of.
         let aimed = !isAimingRun && ordered.contains { $0.id == model.aimingID }
-        let selected = !aimed && !isAimingRun && ordered.contains { $0.id == model.selectedID }
+        let selected = !aimed && !isAimingRun && ordered.contains { $0.id == model.stripSelectedID }
         let highlight: Color? = aimed ? .orange : selected ? .accentColor : nil
         let peek = Array(ordered.prefix(StripMetrics.stackPeek))
         let step = StripMetrics.stackStep
@@ -630,7 +630,7 @@ struct StripView: View {
     private func row(for window: ManagedWindow) -> some View {
         // While a run of windows is aimed, that run is the only highlight on the strip; and a
         // maximized window with a stack beside it is highlighted as one group, not as a row.
-        let isSelected = window.id == model.selectedID && !isAimingRun
+        let isSelected = window.id == model.stripSelectedID && !isAimingRun
         // Aiming borrows the highlight and marks it in a different colour, so it is never mistaken
         // for the window that actually has focus.
         // A run of several aimed windows is drawn as one highlight behind them all, so its rows
@@ -670,7 +670,7 @@ struct StripView: View {
         .help(window.displayTitle)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(window.displayTitle)
-        .accessibilityAddTraits(window.id == model.selectedID ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(window.id == model.stripSelectedID ? [.isButton, .isSelected] : .isButton)
         // The strip's one gesture is for the pointer.
         .accessibilityAction { onSelect(window) }
     }

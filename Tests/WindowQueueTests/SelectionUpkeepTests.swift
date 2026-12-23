@@ -105,6 +105,51 @@ final class SelectionUpkeepTests: XCTestCase {
         XCTAssertEqual(app.target(in: [window(1)], recent: [], current: 1, hidden: [2, 3]), .launch(bundleID: "com.example.2"))
     }
 
+    /// After "Back to the strip" the group's tile holds the selection, whichever of its windows that is.
+    func testCyclingGoesOnFromAGroupSteppedOutOf() {
+        for selected in [2, 3, 4] as [CGWindowID] {
+            for (delta, expected) in [(1, 5), (-1, 1), (2, 6), (-2, 6)] as [(Int, CGWindowID)] {
+                let model = makeModel([window(1), window(2), window(3), window(4), window(5), window(6)], selected: 1)
+                model.makeGroup([2, 3, 4])
+                model.select(id: selected, announce: false)
+                model.closeOpenGroup()
+                XCTAssertEqual(model.cycle(by: delta)?.id, expected, "\(selected) by \(delta)")
+            }
+        }
+    }
+
+    /// The tile stands where the group's first window is, so what lies between its windows comes after it.
+    func testCyclingFromAGroupWhoseWindowsLieApart() {
+        for selected in [2, 4] as [CGWindowID] {
+            for (delta, expected) in [(1, 3), (-1, 1)] as [(Int, CGWindowID)] {
+                let model = makeModel([window(1), window(2), window(3), window(4), window(5)], selected: 1)
+                model.makeGroup([2, 4])
+                model.select(id: selected, announce: false)
+                model.closeOpenGroup()
+                XCTAssertEqual(model.cycle(by: delta)?.id, expected, "\(selected) by \(delta)")
+            }
+        }
+    }
+
+    func testCyclingStopsAtTheEndFromAGroupSteppedOutOf() {
+        let model = makeModel([window(1), window(2), window(3)], selected: 1)
+        model.wrapsAround = false
+        model.makeGroup([2, 3])
+        model.select(id: 3, announce: false)
+        model.closeOpenGroup()
+        XCTAssertNil(model.cycle(by: 1))
+        XCTAssertEqual(model.cycle(by: -1)?.id, 1)
+    }
+
+    func testALockedGroupSteppedOutOfIsStillWalked() {
+        let model = makeModel([window(1), window(2), window(3), window(4)], selected: 1)
+        model.makeGroup([2, 3, 4])
+        model.select(id: 3, announce: false)
+        model.toggleGroupLock()
+        model.closeOpenGroup()
+        XCTAssertEqual(model.cycle(by: 1)?.id, 4)
+    }
+
     func testMovingWithinAGroupStillGoesWindowByWindow() {
         let model = makeModel([window(1), window(2), window(3), window(4)], selected: 1)
         model.makeGroup([1, 2, 3])

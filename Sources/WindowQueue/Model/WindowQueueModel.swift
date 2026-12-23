@@ -40,6 +40,8 @@ final class WindowQueueModel: ObservableObject {
     @Published var currentSpaceID: UInt64? {
         didSet {
             guard currentSpaceID != oldValue else { return }
+            // There, or somewhere else after all.
+            if headedSpaceID != nil { headedSpaceID = nil }
             // The marker belongs to one workspace; leaving it takes the marker away, and arriving
             // on another empty one puts it back there.
             updateEmptySlot(clearingSelection: true)
@@ -74,7 +76,11 @@ final class WindowQueueModel: ObservableObject {
     }
 
     /// Connected displays, numbered left to right.
-    @Published var monitors: [Monitor] = []
+    @Published var monitors: [Monitor] = [] {
+        didSet {
+            if let headedSpaceID, isShown(headedSpaceID) { self.headedSpaceID = nil }
+        }
+    }
     /// The display being worked on: the one with the keyboard focus.
     @Published var currentMonitorID: CGDirectDisplayID? {
         didSet { seatAim() }
@@ -86,6 +92,8 @@ final class WindowQueueModel: ObservableObject {
     @Published var queuePerMonitor = false
     /// The monitor whose queue `visibleWindows` is, while a strip on another one is being handled.
     private var monitorOverride: CGDirectDisplayID?
+    /// `visibleWindows` is what a strip shows, or what is aimed at, which can be ahead of the workspace on show.
+    private var isForStrip = false
     /// Desktop ids in Mission Control order, so a window can be labelled with its workspace number.
     @Published var spaceOrder: [UInt64] = [] {
         didSet {
@@ -121,6 +129,60 @@ final class WindowQueueModel: ObservableObject {
     /// arrangement rather than undoing it a moment later; the sort shortcut turns it back on.
     var onManualReorder: (() -> Void)?
 
+    // MARK: - Ahead of a switch
+
+    /// The workspace a switch asked for goes to, until it is on show. The strip and the aim are ahead: what
+    /// a shortcut acts on is still what is on show.
+    @Published private(set) var headedSpaceID: UInt64?
+
+    /// The window that will be selected there.
+    private var headedSelectionID: CGWindowID?
+
+    /// The user has asked for another workspace. One on show already needs no waiting for.
+    func head(for space: UInt64, frontToBack: @autoclosure () -> [CGWindowID] = []) {
+        let isAhead = spaceOrder.contains(space) && !isShown(space)
+        // Settled first, as setting the other draws the strip.
+        headedSelectionID = isAhead ? windowInUse(on: space, frontToBack: frontToBack())?.id : nil
+        let headed = isAhead ? space : nil
+        guard headedSpaceID != headed else { return }
+        headedSpaceID = headed
+        if aimingID != nil { seatAim() }
+    }
+
+    /// It has taken too long, and may not happen at all.
+    func endHeading(for space: UInt64) {
+        guard headedSpaceID == space else { return }
+        headedSpaceID = nil
+        if aimingID != nil { seatAim() }
+    }
+
+    private func isShown(_ space: UInt64) -> Bool {
+        space == currentSpaceID || monitors.contains { $0.shownSpaceID == space }
+    }
+
+    /// The same, for the strip of a monitor. With desktops of its own, only that monitor's strip is ahead.
+    private func headedSpace(onMonitor monitor: CGDirectDisplayID?) -> UInt64? {
+        guard let headedSpaceID else { return nil }
+        guard queuePerMonitor, let monitor = monitor ?? currentMonitorID,
+              let owner = monitors.first(where: { $0.spaceIDs.contains(headedSpaceID) }) else { return headedSpaceID }
+        return owner.id == monitor ? headedSpaceID : nil
+    }
+
+    /// On the way to another workspace, its windows are the ones to aim at.
+    var isNothingToAimAt: Bool { onMonitor(currentMonitorID) { visibleWindows.isEmpty } }
+
+    /// The window the strip marks.
+    var stripSelectedID: CGWindowID? {
+        headedSpaceID != nil ? headedSelectionID : selectedID
+    }
+
+    /// The number of the workspace being gone to, on the strip of its monitor.
+    func headedWorkspaceNumber(onMonitor monitor: CGDirectDisplayID?) -> Int? {
+        guard let headedSpaceID else { return nil }
+        if let monitor, let owner = monitors.first(where: { $0.spaceIDs.contains(headedSpaceID) }), owner.id != monitor { return nil }
+        return spaceOrder.firstIndex(of: headedSpaceID).map { $0 + 1 }
+    }
+
     // MARK: - Visible slice
 
     var visibleWindows: [ManagedWindow] {
@@ -146,6 +208,9 @@ final class WindowQueueModel: ObservableObject {
     /// Runs `body` with the queue as the strip on `monitor` shows it: in multi-monitor mode each
     /// monitor has its own, and a drag on a strip reorders that one.
     func onMonitor<T>(_ monitor: CGDirectDisplayID?, _ body: () -> T) -> T {
+        let wasForStrip = isForStrip
+        isForStrip = true
+        defer { isForStrip = wasForStrip }
         guard queuePerMonitor, let monitor, monitor != currentMonitorID else { return body() }
         let previous = monitorOverride
         monitorOverride = monitor
@@ -193,6 +258,10 @@ final class WindowQueueModel: ObservableObject {
 
     /// The empty workspace's marker belongs on the strip of the monitor being worked on.
     func slotPlacement(onMonitor monitor: CGDirectDisplayID?) -> StripLayout.SlotPlacement? {
+        if let space = headedSpace(onMonitor: monitor) {
+            guard !windows.contains(where: { $0.spaceID == space && !$0.isMinimized }) else { return nil }
+            return place(ofSlotBefore: slotAnchor(for: space), among: stripWindows(onMonitor: monitor))
+        }
         guard !queuePerMonitor || monitor == nil || monitor == currentMonitorID else { return nil }
         return slotPlacement
     }
@@ -202,8 +271,9 @@ final class WindowQueueModel: ObservableObject {
         let viewed = monitorOverride ?? currentMonitorID
         let isCurrent = monitorOverride == nil
         // Another monitor's strip shows the desktop that monitor has on show.
-        let shown = isCurrent ? currentSpaceID
-            : monitors.first { $0.id == viewed }?.shownSpaceID ?? currentSpaceID
+        let headed = isForStrip || aimingID != nil ? headedSpace(onMonitor: viewed) : nil
+        let shown = headed ?? (isCurrent ? currentSpaceID
+            : monitors.first { $0.id == viewed }?.shownSpaceID ?? currentSpaceID)
         if scope == .monitor {
             var indices = Array(windows.indices)
             if monitors.count > 1, let viewed {
@@ -237,15 +307,19 @@ final class WindowQueueModel: ObservableObject {
     /// Starts aiming at whatever is selected, so the first step moves from where the user is.
     @discardableResult
     func beginAiming() -> ManagedWindow? {
+        let wasForStrip = isForStrip
+        isForStrip = true
+        defer { isForStrip = wasForStrip }
         aimAnchorID = nil
         aimPinnedIDs = []
         lastAimStep = 1
         // Started from inside a group, aiming starts there too: the windows to choose between are
         // the ones on show, not the queue the group is folded into.
-        aimInsideGroupID = selectedID.flatMap { group(of: $0)?.id }
+        let start = stripSelectedID
+        aimInsideGroupID = start.flatMap { group(of: $0)?.id }
         if aimableWindows.isEmpty { aimInsideGroupID = nil }
         let aimable = aimableWindows
-        let selected = selectedID.flatMap { id in aimable.first { $0.id == id }?.id }
+        let selected = [start, selectedID].lazy.compactMap { $0 }.first { id in aimable.contains { $0.id == id } }
         aimingID = selected ?? aimable.first?.id
         closeGroupLeftOpen()
         return aimedWindow
@@ -1588,18 +1662,32 @@ final class WindowQueueModel: ObservableObject {
         select(id: id, announce: announce)
     }
 
+    /// Where the walk stands with the selection in a group that was stepped out of: on the group's
+    /// tile, which is where its first window is, whichever of its windows is selected. The group's
+    /// one stop is put there. Nil when the selection is anywhere else.
+    private func placeOfClosedGroup(in stops: inout [ManagedWindow]) -> Int? {
+        guard let selectedID, let group = group(of: selectedID), group.id != openGroupID, group.id != lockedGroupID,
+              let stop = stops.firstIndex(where: { group.ids.contains($0.id) }) else { return nil }
+        let window = stops.remove(at: stop)
+        let ahead = Set(visibleWindows.prefix { !group.ids.contains($0.id) }.map(\.id))
+        let place = stops.lastIndex { ahead.contains($0.id) }.map { $0 + 1 } ?? 0
+        stops.insert(window, at: place)
+        return place
+    }
+
     /// Moves the selection by `delta` positions within the visible slice, wrapping around at the
     /// ends unless that is turned off. At an end with wrapping off, nothing changes.
     @discardableResult
     func cycle(by delta: Int) -> ManagedWindow? {
-        let visible = cyclableWindows(backwards: delta < 0)
+        var visible = cyclableWindows(backwards: delta < 0)
         guard !visible.isEmpty else { return nil }
+        let steppedOutOf = placeOfClosedGroup(in: &visible)
         if Diagnostics.isEnabled, !groups.isEmpty {
             let stops = visible.map { "\($0.appName) \($0.id)\(group(of: $0.id).map { "/g\($0.id)" } ?? "")" }
             Diagnostics.note("cycle \(delta) from \(selectedID.map(String.init) ?? "none") "
                              + "open=\(openGroupID.map(String.init) ?? "none") stops: \(stops.joined(separator: ", "))")
         }
-        let current = visible.firstIndex { $0.id == selectedID } ?? (delta > 0 ? -1 : visible.count)
+        let current = steppedOutOf ?? visible.firstIndex { $0.id == selectedID } ?? (delta > 0 ? -1 : visible.count)
         let next = step(from: current, by: delta, count: visible.count)
         guard wrapsAround || next != current else { return nil }
         let window = visible[next]
@@ -1676,14 +1764,15 @@ final class WindowQueueModel: ObservableObject {
         onManualReorder?()
     }
 
-    func moveToStart() {
-        guard let selectedID else { return }
-        move(id: selectedID, toVisiblePosition: 0)
+    /// Moves a window, the selected one unless told otherwise, to the front of the visible slice.
+    func moveToStart(_ id: CGWindowID? = nil) {
+        guard let id = id ?? selectedID else { return }
+        move(id: id, toVisiblePosition: 0)
     }
 
-    func moveToEnd() {
-        guard let selectedID else { return }
-        move(id: selectedID, toVisiblePosition: visibleIndices.count - 1)
+    func moveToEnd(_ id: CGWindowID? = nil) {
+        guard let id = id ?? selectedID else { return }
+        move(id: id, toVisiblePosition: visibleIndices.count - 1)
     }
 
     /// The window the selection should fall to once `id` is gone.
@@ -1867,10 +1956,12 @@ final class WindowQueueModel: ObservableObject {
     /// The marker's place among the windows the strip shows.
     var slotPlacement: StripLayout.SlotPlacement? {
         guard let emptySlot else { return nil }
-        guard let before = emptySlot.beforeID, visibleWindows.contains(where: { $0.id == before }) else {
-            return .end
-        }
-        return .before(before)
+        return place(ofSlotBefore: emptySlot.beforeID, among: visibleWindows)
+    }
+
+    private func place(ofSlotBefore id: CGWindowID?, among windows: [ManagedWindow]) -> StripLayout.SlotPlacement {
+        guard let id, windows.contains(where: { $0.id == id }) else { return .end }
+        return .before(id)
     }
 
     /// Records that windows now live on `space` and moves them in the queue to where that workspace's

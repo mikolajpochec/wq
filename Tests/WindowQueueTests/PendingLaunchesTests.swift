@@ -205,4 +205,43 @@ final class PendingLaunchesTests: XCTestCase {
         if let other = m(&p, 21, 5, started: 0.2, picks: 2) { p.opened(21, pid: 7, for: other, at: start + 5) }
         XCTAssertEqual(m(&p, 22, 7, started: 2.8, picks: 2)?.id, slow)
     }
+
+    // MARK: - A window in place of the launched one
+
+    /// Chrome asks for a profile first. That window opens where the user is, and the browser's own,
+    /// which comes once it is picked, on the workspace Chrome was last used on.
+    private func servedByAPicker(picks: Int = 2) -> PendingLaunches {
+        var p = PendingLaunches()
+        _ = add(&p, 0, picks: 1)
+        let a = m(&p, 50, 1, started: -500, picks: 1)!
+        p.opened(50, pid: 7, for: a, at: start + 1)
+        p.served(by: 50, pid: 7, launch: a, shown: ["main": 8], picks: picks, at: start + 1)
+        return p
+    }
+
+    func testAWindowInPlaceOfTheLaunchedOneIsTheLaunchsToo() {
+        let p = servedByAPicker()
+        let found = p.replacement(60, pid: 7, selectedPID: 7, picks: 2, now: start + 3)
+        XCTAssertEqual(found?.replaced, 50)
+        XCTAssertEqual(found?.launch.shown, ["main": 8], "it belongs where the first one was")
+        XCTAssertEqual(found?.launch.picks, 2)
+        XCTAssertEqual(found?.launch.focus.selectedID, 50)
+        XCTAssertNotNil(p.replacement(60, pid: 7, selectedPID: 7, picks: 2, now: start + 40), "picking can take a while")
+    }
+
+    func testWhatIsNotInItsPlace() {
+        let p = servedByAPicker()
+        XCTAssertNil(p.replacement(50, pid: 7, selectedPID: 7, picks: 2, now: start + 3), "the window itself, listed later")
+        XCTAssertNil(p.replacement(60, pid: 8, selectedPID: 7, picks: 2, now: start + 3), "another app's")
+        XCTAssertNil(p.replacement(60, pid: 7, selectedPID: 7, picks: 3, now: start + 3), "the user has gone elsewhere")
+        XCTAssertNil(p.replacement(60, pid: 7, selectedPID: 7, picks: 2, now: start + 62), "too long ago")
+        XCTAssertNil(p.replacement(60, pid: 7, selectedPID: 8, picks: 2, now: start + 3), "a click in another app")
+        XCTAssertNotNil(p.replacement(60, pid: 7, selectedPID: nil, picks: 2, now: start + 3), "none is selected once the first closes")
+    }
+
+    func testAnotherLaunchEndsIt() {
+        var p = servedByAPicker()
+        _ = add(&p, 5, picks: 2)
+        XCTAssertNil(p.replacement(60, pid: 7, selectedPID: 7, picks: 2, now: start + 6))
+    }
 }

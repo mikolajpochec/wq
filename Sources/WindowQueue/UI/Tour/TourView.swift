@@ -10,7 +10,11 @@ struct TourView: View {
     @ObservedObject var sim: TourSim
     var close: () -> Void = {}
 
-    static let size = NSSize(width: 980, height: 640)
+    static let size = NSSize(width: 980, height: 690)
+    private static let headerHeight: CGFloat = 46
+    private static let footerHeight: CGFloat = 54
+    /// What a page has to fit in, its margins included.
+    static let pageHeight = size.height - headerHeight - footerHeight - 2
 
     init(model: TourModel, close: @escaping () -> Void = {}) {
         self.model = model
@@ -23,21 +27,24 @@ struct TourView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            Group {
-                switch model.page {
-                case .welcome: welcome
-                case .basics, .aiming, .tiling: lesson
-                case .setup: setup
-                case .tips: tips
-                case .done: allSet
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            pageContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.page == .done ? .center : .top)
             Divider()
             footer
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    var pageContent: some View {
+        switch model.page {
+        case .welcome: welcome
+        case .basics, .aiming, .tiling: lesson
+        case .setup: setup
+        case .tips: tips
+        case .done: allSet
+        }
     }
 
     // MARK: - Frame
@@ -67,8 +74,8 @@ struct TourView: View {
                 }
             }
         }
-        .padding(.vertical, 10)
         .frame(maxWidth: .infinity)
+        .frame(height: Self.headerHeight)
     }
 
     private var footer: some View {
@@ -88,6 +95,9 @@ struct TourView: View {
                     .controlSize(.large)
                     .buttonStyle(.borderedProminent)
             } else {
+                if model.returnContinues && model.page != .tips {
+                    returnHint
+                }
                 Button("Next") { model.next() }
                     .keyboardShortcut(.rightArrow, modifiers: [.command])
                     .controlSize(.large)
@@ -95,7 +105,15 @@ struct TourView: View {
             }
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 12)
+        .frame(height: Self.footerHeight)
+    }
+
+    private var returnHint: some View {
+        HStack(spacing: 5) {
+            Text("Press").font(.system(size: 11)).foregroundStyle(.secondary)
+            KeyCaps(text: "↩", small: true)
+        }
+        .padding(.trailing, 4)
     }
 
     // MARK: - Building blocks
@@ -159,20 +177,46 @@ struct TourView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.1)))
     }
 
-    private func tasks(_ items: [(TourEvent, String)]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    /// The page's "Your turn" checklist, right under the desktop it is done on.
+    private var tasks: some View {
+        VStack(alignment: .leading, spacing: 7) {
             Text("YOUR TURN").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                let done = model.done.contains(item.0)
-                HStack(spacing: 7) {
-                    Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(done ? Color.green : Color.secondary)
-                        .contentTransition(.symbolEffect(.replace))
-                    Text(.init(item.1)).font(.system(size: 12))
-                        .strikethrough(done, color: .secondary)
-                        .foregroundStyle(done ? .secondary : .primary)
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                      alignment: .leading, spacing: 7) {
+                ForEach(Array(model.tasks.enumerated()), id: \.offset) { _, item in
+                    let done = model.done.contains(item.event)
+                    HStack(spacing: 7) {
+                        Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(done ? Color.green : Color.secondary)
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(.init(item.text)).font(.system(size: 12))
+                            .strikethrough(done, color: .secondary)
+                            .foregroundStyle(done ? .secondary : .primary)
+                    }
+                    .animation(.easeOut(duration: 0.2), value: done)
                 }
-                .animation(.easeOut(duration: 0.2), value: done)
+            }
+        }
+        .frame(width: SimDesktopView.size.width, alignment: .leading)
+    }
+
+    /// Under the desktop once everything asked for is done. The page stays until the user goes on.
+    private var stepDone: some View {
+        let isTip = model.page == .tips
+        let hasNextTip = isTip && model.nextTipIndex(after: model.tipIndex) != nil
+        return HStack(spacing: 8) {
+            Label(isTip ? "You've got it" : "That's all of it", systemImage: "checkmark.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.green)
+            Text("Keep trying it for as long as you like.")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+            Spacer()
+            if isTip {
+                Button("Watch Preview") { model.playDemo() }.controlSize(.small)
+                if model.returnContinues { returnHint }
+                Button(hasNextTip ? "Next Tip" : "Finish") { model.goOn() }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
             }
         }
     }
@@ -217,31 +261,37 @@ struct TourView: View {
                 }
                 .animation(.easeOut(duration: 0.25), value: model.demoPlaying)
                 .animation(.easeOut(duration: 0.25), value: model.awaitingUser)
-            HStack(spacing: 8) {
-                Circle().fill(model.demoPlaying ? Color.red : Color.green).frame(width: 7, height: 7)
-                Text(model.demoPlaying
-                     ? (model.page == .tips ? "Preview, press its keys to try it yourself" : "Demo, press any shortcut or click to try it yourself")
-                     : "Your turn. The desktop is pretend, your real windows stay put")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if model.page == .tips {
-                    if model.demoPlaying {
-                        Button("Stop Preview") { model.finishDemo() }
-                            .controlSize(.small)
-                    } else {
-                        Button("Watch Preview") { model.playDemo() }
-                            .controlSize(.small)
+            Group {
+                if model.isStepDone {
+                    stepDone
+                } else {
+                    HStack(spacing: 8) {
+                        Circle().fill(model.demoPlaying ? Color.red : Color.green).frame(width: 7, height: 7)
+                        Text(model.demoPlaying
+                             ? (model.page == .tips ? "Preview, press its keys to try it yourself" : "Demo, press any shortcut or click to try it yourself")
+                             : "Your turn. The desktop is pretend, your real windows stay put")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if model.page == .tips {
+                            if model.demoPlaying {
+                                Button("Stop Preview") { model.finishDemo() }
+                                    .controlSize(.small)
+                            } else {
+                                Button("Watch Preview") { model.playDemo() }
+                                    .controlSize(.small)
+                            }
+                        } else if model.demoPlaying {
+                            Button("Stop Demo") { model.finishDemo() }
+                                .controlSize(.small)
+                        } else if !model.page.demo.isEmpty {
+                            Button("Watch Demo") { model.playDemo() }
+                                .controlSize(.small)
+                        }
                     }
-                } else if model.demoPlaying {
-                    Button("Stop Demo") { model.finishDemo() }
-                        .controlSize(.small)
-                } else if !model.page.demo.isEmpty {
-                    Button("Watch Demo") { model.playDemo() }
-                        .controlSize(.small)
                 }
             }
-            .frame(width: SimDesktopView.size.width)
+            .frame(width: SimDesktopView.size.width, height: 24)
         }
     }
 
@@ -249,7 +299,7 @@ struct TourView: View {
 
     private var welcome: some View {
         HStack(alignment: .top, spacing: 24) {
-            ScrollView {
+            Group {
                 VStack(alignment: .leading, spacing: 14) {
                     pageTitle("Welcome to WindowQueue")
                     paragraph("Every window you open joins a **queue**, shown as a strip of icons at the edge of the screen. Go through it from the keyboard, pick several windows at once, tile them, group them.")
@@ -296,14 +346,15 @@ struct TourView: View {
 
     private var lesson: some View {
         HStack(alignment: .top, spacing: 24) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    lessonText
-                }
-                .padding(.trailing, 4)
+            VStack(alignment: .leading, spacing: 12) {
+                lessonText
             }
-            .frame(width: 300)
-            desktop
+            .padding(.trailing, 4)
+            .frame(width: 300, alignment: .leading)
+            VStack(alignment: .leading, spacing: 12) {
+                desktop
+                tasks
+            }
         }
         .padding(24)
     }
@@ -321,7 +372,6 @@ struct TourView: View {
                 keyRow([model.combo(.moveLeft), model.combo(.moveRight)], "Move the window earlier or later in the queue", joiner: "/")
             }
             callout("cursorarrow.click", "Click an icon to focus its window, or scroll over the strip to run through the queue. Hovering focuses the window under the pointer; you can turn that off in Setup.")
-            tasks(taskList)
         case .aiming:
             pageTitle("Aiming mode")
             enterAiming("The screen dims, the strip grows and an orange aim appears. Nothing takes focus until you say so.")
@@ -334,7 +384,6 @@ struct TourView: View {
                 keyRow(["esc"], "Leave, changing nothing")
             }
             callout("keyboard", "**No \(superKey) needed while aiming:** shortcuts work with their letter alone, \(bareShortcuts).")
-            tasks(taskList)
         case .tiling:
             pageTitle("Tiling")
             enterAiming("Tiling happens there: aim at two or more windows and a menu of layouts appears beside them.")
@@ -345,30 +394,14 @@ struct TourView: View {
                 keyRow(["[", "]"], "Pick another layout", joiner: "/")
                 keyRow(["\(superKey)["], "While aiming: move a window, and the tiles follow")
             }
-            tasks(taskList)
         default:
             EmptyView()
         }
     }
 
-    /// The page's "Your turn" checklist.
-    private var taskList: [(TourEvent, String)] {
-        let superKey = model.superSymbol
-        switch model.page {
-        case .basics: return [(.cycled, "Go to the next window with \(model.combo(.cycleNext))"), (.moved, "Move a window along the queue with \(model.combo(.moveLeft))"),
-                   (.clicked, "Click an icon in the strip")]
-        case .aiming: return [(.aimed, "Tap \(superKey) on its own to enter aiming mode"), (.aimedThree, "Aim three windows with ⇧]"),
-                   (.confirmed, "Focus one with ↩ or another \(superKey) tap")]
-        case .tiling: return [(.aimed, "Tap \(superKey) on its own to enter aiming mode"),
-                   (.tiled, "Tile windows with ⇧], then \(model.intoArrow) and ↩"), (.reorderedTiles, "Aim, then reorder the tiles with \(superKey)["),
-                   (.secondLayout, "Try a second layout")]
-        default: return []
-        }
-    }
-
     /// What the desktop shows once the demo hands over: it's the user's turn now, and where to start.
     private var turnPrompt: some View {
-        let next = model.currentTip?.hint ?? taskList.first { !model.done.contains($0.0) }?.1
+        let next = model.currentTip?.hint ?? model.tasks.first { !model.done.contains($0.event) }?.text
         return VStack(spacing: 6) {
             Label("Your turn", systemImage: "hand.point.up.left.fill")
                 .font(.system(size: 15, weight: .bold))
@@ -400,9 +433,12 @@ struct TourView: View {
 
     // MARK: - Setup
 
+    /// Small enough to leave the settings around it their room, so that none is out of sight.
+    private static let setupDesktop = CGSize(width: 390, height: 260)
+
     private var setup: some View {
         HStack(alignment: .top, spacing: 24) {
-            ScrollView {
+            Group {
                 VStack(alignment: .leading, spacing: 16) {
                     pageTitle("Make it yours")
                     paragraph("The settings that matter most. Everything else is in Settings, from the menu bar icon.")
@@ -436,52 +472,63 @@ struct TourView: View {
                             scopeChoice(.currentSpace, "square.on.square", "Each workspace", "Only the desktop on show.")
                         }
                     }
-                    setting("Strip", "Where the strip sits.") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Picker("", selection: $store.prefs.stripSide) {
-                                ForEach(StripSide.allCases) { Text($0.title).tag($0) }
-                            }
-                            .pickerStyle(.segmented).labelsHidden()
-                            Picker("", selection: $store.prefs.stripAlignment) {
-                                ForEach(StripAlignment.allCases) { Text($0.title).tag($0) }
-                            }
-                            .pickerStyle(.segmented).labelsHidden()
-                            Toggle("Hide it until aiming mode opens", isOn: $store.prefs.invisibleStrip)
-                        }
-                    }
-                    setting("Pointer", "") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Toggle("Focus the window under the pointer", isOn: $store.prefs.focusFollowsMouse)
-                            Toggle("Move the pointer to windows focused from the keyboard", isOn: $store.prefs.warpCursorToWindow)
-                        }
-                    }
-                    setting("Launcher", "Opened by \(model.combo(.openLauncher)), and by a double tap of \(model.superSymbol).") {
-                        Picker("", selection: $store.prefs.launcher) {
-                            ForEach(LauncherApp.allCases) { launcher in
-                                Text(launcher.isAvailable ? launcher.title : "\(launcher.title) (not installed)").tag(launcher)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 200)
-                    }
-                    setting("Startup", "") {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Toggle("Launch at login", isOn: $store.prefs.launchAtLogin)
-                                .disabled(!LoginItem.isInstalled)
-                            if !LoginItem.isInstalled {
-                                Text("Available once WindowQueue is in the Applications folder.")
-                                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
                 }
                 .padding(.trailing, 8)
             }
             .frame(width: 330)
-            VStack(spacing: 8) {
-                SimDesktopView(sim: sim, prefs: store.prefs, showsStripSetting: true)
-                Text("Preview, the strip follows your choices")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(spacing: 8) {
+                    SimDesktopView(sim: sim, prefs: store.prefs, showsStripSetting: true, frameSize: Self.setupDesktop)
+                    Text("Preview, the strip follows your choices")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                HStack(alignment: .top, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        setting("Strip", "Where the strip sits.") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Picker("", selection: $store.prefs.stripSide) {
+                                    ForEach(StripSide.allCases) { Text($0.title).tag($0) }
+                                }
+                                .pickerStyle(.segmented).labelsHidden()
+                                Picker("", selection: $store.prefs.stripAlignment) {
+                                    ForEach(StripAlignment.allCases) { Text($0.title).tag($0) }
+                                }
+                                .pickerStyle(.segmented).labelsHidden()
+                                Toggle("Hide it until aiming mode opens", isOn: $store.prefs.invisibleStrip)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 16) {
+                        setting("Launcher", "Opened by \(model.combo(.openLauncher)), and by a double tap of \(model.superSymbol).") {
+                            Picker("", selection: $store.prefs.launcher) {
+                                ForEach(LauncherApp.allCases) { launcher in
+                                    Text(launcher.isAvailable ? launcher.title : "\(launcher.title) (not installed)").tag(launcher)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 200)
+                        }
+                        setting("Startup", "") {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Toggle("Launch at login", isOn: $store.prefs.launchAtLogin)
+                                    .disabled(!LoginItem.isInstalled)
+                                if !LoginItem.isInstalled {
+                                    Text("Available once WindowQueue is in the Applications folder.")
+                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                setting("Pointer", "") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Focus the window under the pointer", isOn: $store.prefs.focusFollowsMouse)
+                        Toggle("Move the pointer to windows focused from the keyboard", isOn: $store.prefs.warpCursorToWindow)
+                    }
+                }
             }
         }
         .padding(24)
@@ -525,13 +572,12 @@ struct TourView: View {
 
     // MARK: - Tips
 
-    /// The tips in a list, each previewed on the desktop beside it and then the user's to try; once
-    /// they have used all its keys the next tip comes up.
+    /// The tips in a list, each previewed on the desktop beside it and then the user's to try.
     private var tips: some View {
         HStack(alignment: .top, spacing: 24) {
             VStack(alignment: .leading, spacing: 10) {
                 pageTitle("A few more things")
-                paragraph("Watch a tip's preview, then try its keys yourself; once you have, the next one comes up. Or pick any from the list.")
+                paragraph("Watch a tip's preview, then try its keys yourself; ↩ then brings up the next one. Or pick any from the list.")
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 6) {
@@ -734,6 +780,19 @@ final class TourWindowController: NSWindowController, NSWindowDelegate {
             model.run(.action(.screenshotWindow))
             snap("tip-user-tried")
         }
+        // Everything asked for is done, and the page waits for the user to go on.
+        if let index = model.tips.firstIndex(where: { $0.id == "declutter" }) {
+            model.showTip(index, scheduled: false)
+            model.takeOver()
+            model.run(.action(.declutter))
+            snap("tip-done")
+        }
+        model.show(.basics, scheduled: false)
+        model.takeOver()
+        model.run(.action(.cycleNext))
+        model.run(.action(.moveLeft))
+        model.click(SimWindow.notes.id)
+        snap("lesson-done")
         window.close()
     }
 }

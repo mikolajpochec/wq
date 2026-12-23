@@ -45,7 +45,7 @@ enum TourPage: Int, CaseIterable, Identifiable {
 }
 
 /// One of the tips on the last page: what it does, its keys, and a preview on the pretend desktop
-/// that the user then tries; the next tip comes up once they have.
+/// that the user then tries.
 struct TourTip: Identifiable {
     /// One of a tip's shortcuts, and what the pretend desktop records once it has been used.
     struct Goal {
@@ -67,7 +67,7 @@ struct TourTip: Identifiable {
 
     func used(_ goal: Goal, in done: Set<TourEvent>) -> Bool { done.contains(goal.event) }
 
-    /// Every one of the tip's shortcuts has been used, so the next tip can come up.
+    /// Every one of the tip's shortcuts has been used.
     func isDone(_ done: Set<TourEvent>) -> Bool { goals.allSatisfy { done.contains($0.event) } }
 }
 
@@ -103,23 +103,19 @@ final class TourModel: ObservableObject {
     /// The desktop is the user's and they haven't done anything yet: it says it's their turn, so it
     /// is not mistaken for something predefined.
     @Published private(set) var awaitingUser = false
-    /// The tip on show. It moves on only once the user has done it (or picks another one).
+    /// The tip on show, until the user goes on or picks another one.
     @Published private(set) var tipIndex = 0
     let sim = TourSim()
     let store: PreferencesStore
     private var demoWork: [DispatchWorkItem] = []
     private var simWatch: AnyCancellable?
-    /// The move to the next tip, a moment after the user has done this one.
-    private var advanceWork: DispatchWorkItem?
-    /// The tip that move goes to.
-    private var advanceTarget: Int?
     /// The tips the user has done on the desktop, ticked in the list.
     @Published private(set) var finishedTips: Set<String> = []
 
     /// Tips other than the tour's own, for a showcase built on the same desktop (What's New).
     private let tipSource: ((TourModel) -> [TourTip])?
-    /// A done tip brings up the next one by itself. Off where the user turns the pages (What's New).
-    var autoAdvance = true
+    /// Return goes on to the next step. Off where the window's own buttons take it (What's New).
+    var takesReturn = true
 
     init(store: PreferencesStore, tips tipSource: ((TourModel) -> [TourTip])? = nil) {
         self.store = store
@@ -144,7 +140,6 @@ final class TourModel: ObservableObject {
     ///   the caller to `run` — for rendering the tour without timers.
     func show(_ page: TourPage, scheduled: Bool = true) {
         stopDemo()
-        cancelAdvance()
         awaitingUser = false
         self.page = page
         sim.clearDone()
@@ -170,11 +165,58 @@ final class TourModel: ObservableObject {
 
     func stop() {
         stopDemo()
-        cancelAdvance()
     }
 
     /// What the user has done on this page; the demo's own doings don't count.
     var done: Set<TourEvent> { demoPlaying ? [] : sim.done }
+
+    // MARK: - Going on
+
+    /// The user has tried everything the page or the tip asks for.
+    var isStepDone: Bool {
+        if let tip = currentTip { return !demoPlaying && (finishedTips.contains(tip.id) || tip.isDone(sim.done)) }
+        let tasks = self.tasks
+        return !tasks.isEmpty && tasks.allSatisfy { done.contains($0.event) }
+    }
+
+    /// Return goes on from here. Nothing in the tour moves on by itself. A page with things to try waits
+    /// for them, and the desktop comes first while it has a use for the key.
+    var returnContinues: Bool {
+        guard takesReturn else { return false }
+        switch page {
+        case .done: return false
+        case .setup: return true
+        case .welcome: return demoPlaying || !sim.usesReturn
+        case .basics, .aiming, .tiling, .tips: return isStepDone && !sim.usesReturn
+        }
+    }
+
+    /// The next tip to do, or the next page once there is none.
+    func goOn() {
+        if page == .tips, let next = nextTipIndex(after: tipIndex) {
+            showTip(next)
+        } else {
+            next()
+        }
+    }
+
+    /// What a lesson page asks the user to try.
+    var tasks: [(event: TourEvent, text: String)] {
+        switch page {
+        case .basics:
+            return [(.cycled, "Go to the next window with \(combo(.cycleNext))"),
+                    (.moved, "Move a window with \(combo(.moveLeft))"),
+                    (.clicked, "Click an icon in the strip")]
+        case .aiming:
+            return [(.aimed, "Tap \(superSymbol) on its own to aim"), (.aimedThree, "Aim three windows with ⇧]"),
+                    (.confirmed, "Focus one with ↩ or another \(superSymbol) tap")]
+        case .tiling:
+            return [(.aimed, "Tap \(superSymbol) on its own to aim"), (.tiled, "Tile windows with ⇧], then \(intoArrow) and ↩"),
+                    (.reorderedTiles, "Aim, then reorder the tiles with \(superSymbol)["), (.secondLayout, "Try a second layout")]
+        default:
+            return []
+        }
+    }
 
     // MARK: - Tips
 
@@ -192,36 +234,17 @@ final class TourModel: ObservableObject {
         showTip(index)
     }
 
-    /// The user has used every one of the tip's shortcuts: it is ticked in the list, and a moment
-    /// later the next tip they haven't done yet comes up. Nothing moves on before that.
+    /// The user has used every one of the tip's shortcuts, so it is ticked in the list. It stays up
+    /// until they go on.
     private func markTipIfDone() {
-        guard page == .tips, !demoPlaying, advanceWork == nil, let tip = currentTip, tip.isDone(sim.done) else { return }
-        if !finishedTips.contains(tip.id) { finishedTips.insert(tip.id) }
-        guard autoAdvance, let next = nextTipIndex(after: tipIndex) else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.page == .tips else { return }
-            self.advanceWork = nil
-            self.advanceTarget = nil
-            self.showTip(next)
-        }
-        advanceWork = work
-        advanceTarget = next
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.advanceDelay, execute: work)
+        guard page == .tips, !demoPlaying, let tip = currentTip, tip.isDone(sim.done), !finishedTips.contains(tip.id) else { return }
+        finishedTips.insert(tip.id)
     }
-
-    /// How long a done tip stays up, its keys all green, before the next one comes.
-    static let advanceDelay: TimeInterval = 1.2
 
     /// The first tip after `index` the user hasn't done, wrapping round; nil once all are done.
     func nextTipIndex(after index: Int) -> Int? {
         let all = tips
         return (1..<max(all.count, 1)).lazy.map { (index + $0) % all.count }.first { !self.finishedTips.contains(all[$0].id) }
-    }
-
-    private func cancelAdvance() {
-        advanceWork?.cancel()
-        advanceWork = nil
-        advanceTarget = nil
     }
 
     var tips: [TourTip] {
@@ -347,7 +370,6 @@ final class TourModel: ObservableObject {
     /// Plays the demo (or the tip's preview) from the start.
     func playDemo(scheduled: Bool = true) {
         stopDemo()
-        cancelAdvance()
         resetDesktop()
         awaitingUser = false
         demoPlaying = true
@@ -399,15 +421,6 @@ final class TourModel: ObservableObject {
     /// afresh, and the tips stay on this one.
     func takeOver() {
         awaitingUser = false
-        if let next = advanceTarget {
-            // This tip is done and the next one is about to come up: what the user does now is
-            // meant for that one. It comes up at once, without its preview, so the key counts.
-            cancelAdvance()
-            tipIndex = next
-            resetDesktop()
-            sim.clearDone()
-            return
-        }
         guard demoPlaying else { return }
         stopDemo()
         resetDesktop()
@@ -481,10 +494,15 @@ final class TourModel: ObservableObject {
 
     // MARK: - The user's turn
 
+    @discardableResult
     func handleKey(keyCode: Int, flags: NSEvent.ModifierFlags, characters: String? = nil, isRepeat: Bool = false) -> Bool {
+        if [kVK_Return, kVK_ANSI_KeypadEnter].contains(keyCode), flags.isDisjoint(with: [.command, .option, .control, .shift]),
+           returnContinues {
+            // Held down, it would run through the tour.
+            if !isRepeat { goOn() }
+            return true
+        }
         guard page.isInteractive else { return false }
-        // A key still held from the tip just done is not a go at the next one.
-        if isRepeat, advanceTarget != nil { return true }
         // The user is trying it: whatever the key, the demo stops at once.
         takeOver()
         return sim.press(keyCode: keyCode, flags: flags, prefs: prefs, characters: characters)

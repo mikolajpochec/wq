@@ -58,6 +58,7 @@ struct PendingLaunches {
     @discardableResult
     mutating func add(display: CGDirectDisplayID?, at: Date, shown: [String: UInt64], focus: LaunchFocus.Launch, picks: Int) -> Int {
         lastID += 1
+        follow = nil
         launches.removeAll { !Self.isCurrent($0, at: at) }
         // An app can keep the window it closed and show the same one at its next launch.
         settled = settled.filter { at.timeIntervalSince($0.value) < Self.succession }
@@ -138,4 +139,35 @@ struct PendingLaunches {
             launches[index].picks = picks
         }
     }
+
+    // MARK: - A window in place of the launched one
+
+    /// The last launched window brought up. An app may only ask something in it (Chrome's profiles) or show a
+    /// splash, and then open the window the launch was for on the workspace it was last used on.
+    private var follow: (window: CGWindowID, pid: pid_t, launch: Launch, at: Date)?
+    /// How long such a window may be up. The user can take their time to answer it.
+    private static let answering: TimeInterval = 60
+
+    /// - Parameter shown: the desktop on show on each display, with the window where the user is.
+    mutating func served(by window: CGWindowID, pid: pid_t, launch: Launch, shown: [String: UInt64], picks: Int, at now: Date) {
+        let focus = LaunchFocus.Launch(selectedID: window, steeringTo: window, isDirect: launch.focus.isDirect)
+        follow = (window, pid, Launch(id: launch.id, display: launch.display, at: now, shown: shown, focus: focus, picks: picks), now)
+    }
+
+    /// The launch a new window goes on with, if the one that served it is gone by now. While that is still
+    /// there, the app is opening several, each where it belongs.
+    /// - Parameters:
+    ///   - selectedPID: the app of the window selected now. Another one's is where the user has gone.
+    ///   - picks: the user's choices so far without clicks, as the first window is answered with one.
+    func replacement(_ window: CGWindowID, pid: pid_t, selectedPID: pid_t?, picks: Int, now: Date) -> (replaced: CGWindowID, launch: Launch)? {
+        guard let follow, follow.window != window, follow.pid == pid, follow.launch.picks == picks,
+              selectedPID.map({ $0 == pid }) ?? true,
+              now.timeIntervalSince(follow.at) < Self.answering else { return nil }
+        return (follow.window, follow.launch)
+    }
+
+    /// A window of that app could be one.
+    func isFollowed(by pid: pid_t) -> Bool { follow?.pid == pid }
+
+    mutating func endFollowing() { follow = nil }
 }

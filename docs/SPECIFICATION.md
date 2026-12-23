@@ -285,7 +285,7 @@ So a closed group is **a single stop**, and the group is "entered" from the side
 
 #### 5.3 `cycle(by delta)` — cycling with wrap-around
 1. `stops = cyclableWindows(backwards: delta < 0)`. Empty → return none, change nothing.
-2. `current` = position of `selectedID` in `stops`; if it is not there (no selection, window covered, outside the slice, skipped member of a closed group): `-1` for `delta > 0`, `0` for `delta ≤ 0`. Effect: forward starts from the first stop, backward from the last.
+2. `current` = position of `selectedID` in `stops`. If the selected window is in a group that is neither open nor locked (the user stepped out of it with "Back to the strip"), the group's one stop is first put where the group's tile stands (at its first visible member), and `current` is that place, whichever member is selected. If there is no place (no selection, window covered, outside the slice): `-1` for `delta > 0`, `0` for `delta ≤ 0`. Effect: forward starts from the first stop, backward from the last.
 3. `next = ((current + delta) mod n + n) mod n` (wrap-around in both directions; `delta` may be > 1, e.g. when scrolling the wheel several steps at once).
 4. `select(stops[next], announce: true)` and return that window.
 
@@ -297,7 +297,7 @@ Examples:
 - Empty slice (an empty workspace in the `currentSpace` scope) → `cycle` returns none.
 - Focus on 3 in `[3,1,2 (10), 4(20)]`: 1,2 covered; `+1` from 3 → 4, `+1` → 3.
 
-Edge case to preserve: if the selected window is a member of a group that is not open (e.g. the group was created when it was already selected, and `select` was not called), and it is not a stop, then `current` = none → start from the end of the list as in step 2.
+- `[1,2,3,4]`, group `{2,3}`, selected 3, stepped out of the group: `+1` → 4, `-1` → 1.
 
 #### 5.4 `clampSelection()` (called at the end of `reconcile`)
 1. If `selectedID` points to a window present in `windows` → nothing.
@@ -501,7 +501,7 @@ The application uses this for dragging the collapsed tile and for "to start/to e
 5. Insertion index in `windows`: `target ≤ 0` → index of the first visible one (`remaining[0]`, or 0); `target ≥ |remaining|` → right after the last visible one; otherwise `remaining[target]` (before the window that is now at that position). Insert.
 Effect: the window lands exactly at position `target` of the slice, the rest shift. Example: `[a,b,c]`, `a → 2` → `[b,c,a]`.
 
-`moveToStart()` = `move(selectedID, toVisiblePosition: 0)`; `moveToEnd()` = `move(selectedID, toVisiblePosition: n − 1)`. No selection → nothing.
+`moveToStart(id = selectedID)` = `move(id, toVisiblePosition: 0)`; `moveToEnd(id = selectedID)` = `move(id, toVisiblePosition: n − 1)`. No id and no selection → nothing.
 
 #### 9.5 The block of the window in focus
 `maximizedGroupIDs`: if `maximizedID` is set → the windows of `visibleWindows` that are the window in focus or are covered, in slice order; returned only when there are ≥ 2 of them, otherwise an empty list. The strip draws the covered windows as one collapsed tile.
@@ -575,7 +575,7 @@ Opening/closing: `openGroupID` is set by `select` (selecting a member opens its 
 
 Traversing groups: §5.2–5.3 (a closed group = a single stop, entered from the side of arrival; an open one = window by window). `isSkippedInsideGroup` is described in §5.2.
 
-Application context (toggle group): in aiming mode with ≥ 2 aimed windows → end of aiming, `makeGroup(aimed)`, `select(first aimed)`, message "Grouped N windows as group K"; with < 2 → message "Aim at two or more windows to group them". Outside aiming: if the selected one is in a group → `ungroup`, message "Ungrouped N windows"; otherwise "Nothing to ungroup".
+Application context (toggle group): in aiming mode with ≥ 2 aimed windows → end of aiming, `makeGroup(aimed)`, message "Grouped N windows as group K"; the selection stays on the window with the keyboard, and if that window is in the new group, the group is opened; with < 2 → message "Aim at two or more windows to group them". Outside aiming: if the selected one is in a group → `ungroup`, message "Ungrouped N windows"; otherwise "Nothing to ungroup".
 
 Groups and tiled groups are not saved between launches.
 
@@ -682,7 +682,7 @@ The set the user aimed at (`chosenAim`) is noted at every step of theirs. After 
 #### 12.11 `endAiming()` and confirmation
 `endAiming()` resets `aimingID`, the anchor, the pinned ones and `aimInsideGroupID`. It does not touch `selectedID` or `openGroupID`.
 
-Confirmation (Return/Space, when not entering a group or opening the layouts menu): the application takes `aimedWindow` (**the single window under the aim**, not the whole range), calls `endAiming()`, `select(that window, announce: false)` and gives it focus. Cancellation (Esc, a click outside the panels): `endAiming()` without selecting. An ordinary click on a window on the strip: cancels aiming, selects the clicked window and focuses it. Multi-window actions (maximize, minimize, close, to start/end, move to workspace, group, snapshot) use `aimedWindows`; with a single aimed window the application first ends aiming and selects that window, then performs the ordinary action. Closing and minimizing do not select it, since the keyboard stays with the window in use. The tiling layouts menu is available when `|aimedWindows| ≥ 2` and the aim does not stand on a group as a whole.
+Confirmation (Return/Space, when not entering a group or opening the layouts menu): the application takes `aimedWindow` (**the single window under the aim**, not the whole range), calls `endAiming()`, `select(that window, announce: false)` and gives it focus. Cancellation (Esc, a click outside the panels): `endAiming()` without selecting. An ordinary click on a window on the strip: cancels aiming, selects the clicked window and focuses it. Multi-window actions (maximize, minimize, close, to start/end, move to workspace, group, snapshot) use `aimedWindows`; with a single aimed window the application first ends aiming and selects that window, then performs the ordinary action. Closing, minimizing and moving to the start or end do not select it, since the keyboard stays with the window in use. The tiling layouts menu is available when `|aimedWindows| ≥ 2` and the aim does not stand on a group as a whole.
 
 ---
 
@@ -1133,6 +1133,17 @@ Transitions (elements appearing/disappearing):
 - empty slot: scale 0.5 + opacity.
 
 #### 6.2. Workspace badge
+
+**Ahead of a switch.** From the moment WindowQueue sets out for another workspace (`leaves(for:)`, by a switch or by
+going to a window there) the strip of its monitor shows where the user is going: the number, the windows in a scope
+limited to the workspace, the empty slot, and the selection on the window that will get it (`windowInUse`). This is
+`headedSpaceID` in the model, for drawing, for drags on the strip and for aiming. Aiming mode opens meanwhile on the
+windows of the workspace being gone to, and an aim already open goes along. Otherwise `visibleWindows`, `selectedID` and
+`currentSpaceID` change when macOS reports the workspace on show, about half a second later. It ends then, on ending up
+elsewhere, and after 1.5 s. Until then the shortcuts that switch workspace (N and the nearest empty one) do nothing
+(`isBlockedOnTheWay`). macOS finishes the slide before the next one in any case. Moving a window to a workspace waits for
+the arrival. A switch made with a trackpad or in
+Mission Control is only known once it is over.
 
 An element of size `iconSize × iconSize` with a margin of 4 around it (`rowHeight` in total, like a row).
 
@@ -1793,14 +1804,14 @@ combination or a bare key, see §5.6 — or with a tile). “Several” = what h
 | `cycleNext` | Select next window | `⌥]` | As above, forward. | As above, forward. | ditto | ditto |
 | `moveLeft` | Move window earlier in queue | `⌥⇧[` | Swaps the selected window with its earlier neighbor in the visible slice (a fullscreen window moves together with the covered ones as a block). Disables auto-sorting. | Moves the aimed windows (the whole series as a block) 1 place earlier; the mode stays. | ditto — the whole block. | — |
 | `moveRight` | Move window later in queue | `⌥⇧]` | As above, later. | As above, later. | ditto | — |
-| `moveToStart` | Move window to start of queue | `⌥⇧↖` (Home) | Moves the selected window to the start of the visible slice. Disables auto-sorting. | The aimed window becomes the selection, the mode ends (without focusing), then as outside aiming. | All aimed windows are moved as a block (in their order) to the start; the mode ends. | Several: “Moved N windows to the start of the queue”. |
+| `moveToStart` | Move window to start of queue | `⌥⇧↖` (Home) | Moves the selected window to the start of the visible slice. Disables auto-sorting. | The mode ends and the aimed window is moved; the selection and the keyboard stay where they were. | All aimed windows are moved as a block (in their order) to the start; the mode ends. | Several: “Moved N windows to the start of the queue”. |
 | `moveToEnd` | Move window to end of queue | `⌥⇧↘` (End) | To the end of the visible slice. | ditto, to the end. | Block to the end. | Several: “Moved N windows to the end of the queue”. |
 | `sortByWorkspace` | Sort queue by workspace | `⌥⇧W` | Turns auto-sorting back on (saved in Settings) and sorts the queue stably by workspace (§9). | Ends the mode (without confirming), then as outside. | ditto | — |
 | `closeWindow` | Close selected window | `⌥Q` | Closes the selected window (§7.4). | The mode ends, closes it. The selection stays, unless it was that window. | The mode ends, closes each aimed window (in queue order). | Several: “Closed N windows”. |
 | `toggleMaximize` | Fullscreen window (again to restore) | `⌥F` | Toggles “fullscreen” of the selected window (§7.2). | Ends the mode **without** selecting the aimed window, then acts on the *selected* window (see the note in §22). | **Nothing happens**, the mode stays open, popup. | Several: “Fullscreen takes one window” / “Aim at a single window, or tile the group with Return”. |
 | `maximizeWindow` | Maximize window | `⌥M` | Fills the screen area (without the strip's space) with the selected window (§7.1). | Aimed → selection, end of mode, maximize. | End of mode, maximizes each in turn. | Several: “Maximized N windows”. |
 | `minimizeWindow` | Minimize window | `⌥H` | Minimizes the selected window (§7.3). | End of mode, minimize. The selection stays, unless it was that window. | End of mode, minimizes each. | Several: “Minimized N windows”. |
-| `toggleGroup` | Group or ungroup windows | `⌥G` | Dissolves the group containing the selected window (§17). | 1 window: **the mode stays open**, warning popup. | End of mode, creates a group from the aimed windows, selects the first of them. | See §17. |
+| `toggleGroup` | Group or ungroup windows | `⌥G` | Dissolves the group containing the selected window (§17). | 1 window: **the mode stays open**, warning popup. | End of mode, creates a group from the aimed windows; the selection and the keyboard stay where they were. | See §17. |
 | `search` | Search windows | `⌥Space` | Opens/closes the window finder (§10). | Ends the mode, opens the window finder. **Note:** the Space key while aiming is a navigation key (“confirm”) regardless of modifiers, so `⌥Space` pressed in aiming mode *confirms the aim* rather than opening the window finder. The window finder can be opened from aiming only with a double tap (default) or a shortcut on a different key. | ditto | — |
 | `openLauncher` | Open the launcher | `⌥R` | Opens the launcher: Spotlight/Raycast/Alfred (§11). | Ends the mode (releases the keyboard), then opens the launcher. | ditto | — |
 | `showOverview` | Show Mission Control | `⌥W` | Opens the workspace overview (Mission Control; on GNOME: Activities overview) (§11). | Ends the mode, then opens the overview. | ditto | — |
@@ -2744,6 +2755,18 @@ While the finder is open: tapping the super key does nothing, focus-follows-mous
   started since goes with the launch that started it. Otherwise a window goes to the earliest one meant within
   3 s of the latest, and older ones then only wait for an app slow to start. So does a launch by a direct
   shortcut served by a second window of an app that had one less than 3 s before, until the user goes on. Opening a launcher replaces everything waited for.
+- A launched window that opens on another workspace is brought to the user's, and the user is not taken to it
+  (`LaunchPlacement.home`). That is the workspace on show on the target monitor when the launch was asked for, or, once
+  the user has picked another window or workspace, the one on show there or being switched to. macOS going to the
+  app's other windows by itself does not count. Windows on every workspace and in macOS fullscreen are left alone. It is
+  done when the window is made and checked again before it gets the focus. If macOS refuses the move, the focus takes
+  the user to the window.
+- An app may first open a window that only asks something or is a splash, and once that is gone the one the launch was
+  for (Chrome's choice of a profile, `PendingLaunches.replacement`). A new window of the same app goes where the first
+  one was when that one is gone within 5 s of it, up to 60 s after it was brought up and unless the user has picked
+  another window or workspace or launched something since. Clicks do not count as that, since the first window is
+  answered with one, unless another app's window is selected. While the first one stays, the app's other windows are left
+  where they open.
 - GNOME: the Spotlight equivalent = search in the Activities overview (`Main.overview.show()` with
   the search field focused) or a configured external launcher (command).
 
@@ -2982,7 +3005,7 @@ focus), `refresh`, `dump` (write the state to the log file). On GNOME the equiva
 1. `toggleMaximize` from aiming mode with a **single** aimed window ends the mode **without**
    selecting the aimed window, so fullscreen applies to the *selected* window — different from the
    aimed one if the user moved the aim. This also applies to the "Fullscreen" tile. (Other window
-   actions — `maximize/minimize/close/moveToStart/End` — select the aimed window first.)
+   actions (`maximize`) select the aimed window first; `minimize/close/moveToStart/End` act on it and leave the selection alone.)
    Recommendation: select the aimed window before fullscreen.
 2. `⌥[`/`⌥]` (the default cycling shortcuts) in aiming mode move the aimed windows in the queue (because
    Option = "moves"), not the aim; `⌥Space` confirms instead of opening the finder.

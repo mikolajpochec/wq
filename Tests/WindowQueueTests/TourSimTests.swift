@@ -1,4 +1,5 @@
 import Carbon.HIToolbox
+import SwiftUI
 import XCTest
 @testable import WindowQueue
 
@@ -89,6 +90,23 @@ final class TourSimTests: XCTestCase {
         XCTAssertTrue(sim.tiled.isEmpty)
     }
 
+    /// As in the app: grouping is about the aimed windows, and the keyboard stays where it was.
+    func testGroupingWhileAimingKeepsTheFocus() {
+        let sim = sim([.safari, .notes, .terminal, .mail])
+        sim.superTap(symbol: "⌥")
+        press(sim, kVK_DownArrow)
+        press(sim, kVK_DownArrow, .shift)
+        press(sim, kVK_ANSI_G)
+        XCTAssertEqual(sim.groups.first?.ids, [2, 3])
+        XCTAssertEqual(sim.selected, SimWindow.safari.id)
+        // The same for breaking it up again.
+        sim.superTap(symbol: "⌥")
+        press(sim, kVK_DownArrow)
+        press(sim, kVK_ANSI_G)
+        XCTAssertTrue(sim.groups.isEmpty)
+        XCTAssertEqual(sim.selected, SimWindow.safari.id)
+    }
+
     func testAGroupLockKeepsCyclingInsideIt() {
         let sim = sim([.safari, .notes, .terminal, .mail])
         sim.superTap(symbol: "⌥")
@@ -97,6 +115,9 @@ final class TourSimTests: XCTestCase {
         press(sim, kVK_ANSI_G) // bare in aiming mode
         XCTAssertEqual(sim.groups.first?.ids, [2, 3])
         XCTAssertEqual(sim.entries.count, 3)
+        // Grouping leaves the focus where it was, so the group is stepped into first.
+        press(sim, kVK_ANSI_RightBracket, .option)
+        XCTAssertEqual(sim.selected, SimWindow.notes.id)
         press(sim, kVK_ANSI_L, [.option, .control])
         XCTAssertNotNil(sim.lockedGroup)
         press(sim, kVK_ANSI_RightBracket, .option)
@@ -511,27 +532,133 @@ final class TourModelTests: XCTestCase {
         XCTAssertTrue(model.done.contains(.cycled))
     }
 
-    func testDoingATipMovesOnToTheNextOne() throws {
+    /// Lets the model look at what the desktop has just recorded.
+    private func settle(_ seconds: TimeInterval = 0.1) {
+        RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    /// The tips, with the one of this id up and the desktop the user's.
+    private func tour(atTip id: String) throws -> (TourModel, Int) {
         let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
         model.show(.tips, scheduled: false)
-        let index = try XCTUnwrap(model.tips.firstIndex { $0.id == "declutter" })
+        let index = try XCTUnwrap(model.tips.firstIndex { $0.id == id })
         model.showTip(index, scheduled: false)
         model.finishDemo()
-        let waited = expectation(description: "not done yet")
-        DispatchQueue.main.asyncAfter(deadline: .now() + TourModel.advanceDelay + 0.4) {
-            XCTAssertEqual(model.tipIndex, index, "no moving on before the tip is done")
-            XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_D, flags: .option))
-            waited.fulfill()
+        return (model, index)
+    }
+
+    func testADoneTipStaysUntilReturn() throws {
+        let (model, index) = try tour(atTip: "declutter")
+        XCTAssertFalse(model.returnContinues)
+        XCTAssertFalse(model.handleKey(keyCode: kVK_Return, flags: []), "nothing to go on from yet")
+        XCTAssertEqual(model.tipIndex, index)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_D, flags: .option))
+        settle(1.6)
+        XCTAssertTrue(model.finishedTips.contains("declutter"), "ticked in the list")
+        XCTAssertEqual(model.tipIndex, index, "and it stays up")
+        XCTAssertTrue(model.isStepDone)
+        XCTAssertTrue(model.returnContinues)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: [], isRepeat: true), "a held key is swallowed")
+        XCTAssertEqual(model.tipIndex, index)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.tipIndex, index + 1)
+        XCTAssertTrue(model.demoPlaying, "the next one previews")
+        XCTAssertFalse(model.isStepDone)
+        model.stop()
+    }
+
+    func testOtherKeysAfterADoneTipAreStillForIt() throws {
+        let (model, index) = try tour(atTip: "declutter")
+        XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_D, flags: .option))
+        settle()
+        XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: .option))
+        XCTAssertEqual(model.tipIndex, index)
+        XCTAssertTrue(model.done.contains(.cycled))
+        XCTAssertTrue(model.isStepDone)
+    }
+
+    /// Opening the search finishes its tip with the panel still up, and Return picks a window there.
+    func testReturnIsTheDesktopsWhileItHasAUseForIt() throws {
+        let (model, index) = try tour(atTip: "search")
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Space, flags: .option))
+        settle()
+        XCTAssertTrue(model.isStepDone)
+        XCTAssertTrue(model.sim.searchOpen)
+        XCTAssertFalse(model.returnContinues)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertFalse(model.sim.searchOpen)
+        XCTAssertEqual(model.tipIndex, index)
+        model.superTap()
+        XCTAssertFalse(model.returnContinues, "it focuses the aimed window")
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertFalse(model.sim.aiming)
+        XCTAssertEqual(model.tipIndex, index)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.tipIndex, index + 1)
+        model.stop()
+    }
+
+    func testTheLastTipLeadsToTheEnd() throws {
+        let (model, index) = try tour(atTip: "declutter")
+        for tip in model.tips.indices where tip != index {
+            model.showTip(tip, scheduled: false)
+            model.finishDemo()
+            for step in model.tips[tip].preview { model.run(step) }
+            settle(0.05)
+            XCTAssertTrue(model.finishedTips.contains(model.tips[tip].id), model.tips[tip].id)
         }
-        wait(for: [waited], timeout: 3)
-        let moved = expectation(description: "next tip")
-        DispatchQueue.main.asyncAfter(deadline: .now() + TourModel.advanceDelay + 0.4) {
-            XCTAssertTrue(model.finishedTips.contains("declutter"), "ticked in the list")
-            XCTAssertEqual(model.tipIndex, index + 1, "the next tip comes up once this one is done")
-            XCTAssertTrue(model.demoPlaying, "and previews")
-            moved.fulfill()
+        XCTAssertEqual(model.nextTipIndex(after: 0), index, "the one not done yet")
+        model.showTip(index, scheduled: false)
+        model.finishDemo()
+        XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_D, flags: .option))
+        settle()
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.page, .done)
+    }
+
+    func testReturnTurnsThePages() {
+        let model = TourModel(store: PreferencesStore())
+        model.sim.animated = false
+        model.show(.welcome, scheduled: false)
+        model.run(.superTap)
+        XCTAssertTrue(model.returnContinues, "the demo's aim is not the user's")
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.page, .basics)
+        XCTAssertFalse(model.returnContinues, "there are things to try first")
+        XCTAssertFalse(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.page, .basics)
+        model.handleKey(keyCode: kVK_ANSI_RightBracket, flags: .option)
+        model.handleKey(keyCode: kVK_ANSI_LeftBracket, flags: [.option, .shift])
+        model.click(SimWindow.notes.id)
+        XCTAssertEqual(model.page, .basics)
+        XCTAssertTrue(model.isStepDone)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.page, .aiming)
+        model.show(.setup)
+        XCTAssertTrue(model.returnContinues)
+        XCTAssertTrue(model.handleKey(keyCode: kVK_Return, flags: []))
+        XCTAssertEqual(model.page, .tips)
+        model.show(.done)
+        XCTAssertFalse(model.handleKey(keyCode: kVK_Return, flags: []), "its button takes it")
+        model.stop()
+    }
+
+    /// Nothing of a page is below the fold, whichever super key the texts name.
+    func testEveryPageFitsTheWindow() {
+        let store = PreferencesStore(unsaved: Preferences())
+        for key in SuperModifier.allCases {
+            store.setSuperModifier(key)
+            let model = TourModel(store: store)
+            for page in [TourPage.welcome, .basics, .aiming, .tiling, .setup] {
+                model.show(page, scheduled: false)
+                let height = NSHostingView(rootView: TourView(model: model).pageContent).fittingSize.height
+                // Permissions still to be granted have a button each.
+                let spare: CGFloat = page == .welcome ? 60 : 0
+                XCTAssertGreaterThan(height, 300)
+                XCTAssertLessThanOrEqual(height + spare, TourView.pageHeight, "\(page) with \(key)")
+            }
         }
-        wait(for: [moved], timeout: 4)
     }
 
     func testStartingTheTourAnewStartsTheTipsAnew() throws {
@@ -555,37 +682,7 @@ final class TourModelTests: XCTestCase {
         model.start(scheduled: false)
         XCTAssertEqual(model.page, .welcome)
         XCTAssertEqual(model.finishedTips, [])
-        XCTAssertEqual(model.nextTipIndex(after: index - 1), index, "the tour moves on to it by itself again")
-    }
-
-    func testAKeyPressedRightAfterATipIsDoneCountsForTheNextTip() throws {
-        let model = TourModel(store: PreferencesStore())
-        model.show(.tips, scheduled: false)
-        let index = try XCTUnwrap(model.tips.firstIndex { $0.id == "declutter" })
-        XCTAssertEqual(model.tips[index + 1].id, "capture")
-        model.showTip(index, scheduled: false)
-        model.finishDemo()
-        XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_D, flags: .option))
-        let pressed = expectation(description: "pressed in the pause")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            XCTAssertEqual(model.tipIndex, index, "still the done tip, the next one is on its way")
-            XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_D, flags: .option, isRepeat: true), "a held key is swallowed")
-            XCTAssertEqual(model.tipIndex, index)
-            XCTAssertTrue(model.handleKey(keyCode: kVK_ANSI_P, flags: .option))
-            XCTAssertEqual(model.tipIndex, index + 1, "the next tip comes up at once")
-            XCTAssertFalse(model.demoPlaying, "with no preview in the way")
-            XCTAssertTrue(model.done.contains(.pictured), "and the key counts for it")
-            pressed.fulfill()
-        }
-        wait(for: [pressed], timeout: 3)
-        let later = expectation(description: "stays")
-        DispatchQueue.main.asyncAfter(deadline: .now() + TourModel.advanceDelay + 0.5) {
-            XCTAssertEqual(model.tipIndex, index + 1)
-            XCTAssertFalse(model.demoPlaying)
-            XCTAssertTrue(model.done.contains(.pictured), "nothing wipes it afterwards")
-            later.fulfill()
-        }
-        wait(for: [later], timeout: 4)
+        XCTAssertEqual(model.nextTipIndex(after: index - 1), index, "it is one to do again")
     }
 
     func testFullscreenTipStartsTiledAndComesBackToTheLayout() throws {

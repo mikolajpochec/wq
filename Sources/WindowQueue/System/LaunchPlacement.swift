@@ -46,6 +46,24 @@ enum LaunchPlacement {
         return shown.merging([display: space]) { $1 }
     }
 
+    /// The workspace a launched window is to be brought to: the user's. Nil when it is there already or
+    /// cannot be brought.
+    /// - Parameters:
+    ///   - opened: the desktop the window opened on.
+    ///   - before: the desktop on show on each display (by UUID) when the launch began.
+    ///   - now: the same now. macOS may have gone to the app's other windows by itself.
+    ///   - hasMovedOn: the user has picked another window or workspace since.
+    ///   - heading: the desktop a switch under way goes to.
+    ///   - desktops: the ordinary desktops of the target display.
+    static func home(opened: UInt64?, before: [String: UInt64], now: [String: UInt64], target: String, hasMovedOn: Bool,
+                     heading: UInt64?, desktops: Set<UInt64>) -> UInt64? {
+        func shown(_ spaces: [String: UInt64]) -> UInt64? { spaces[target] ?? (spaces.count == 1 ? spaces.values.first : nil) }
+        // A switch on another monitor says nothing about this one.
+        let home = hasMovedOn ? heading.flatMap { desktops.contains($0) ? $0 : nil } ?? shown(now) : shown(before)
+        guard let opened, let home, opened != home, desktops.contains(opened), desktops.contains(home) else { return nil }
+        return home
+    }
+
     /// The desktops to put back on show once a launched window has been taken to the target display.
     ///
     /// Activating an app whose windows all sit on hidden desktops makes macOS slide a display over

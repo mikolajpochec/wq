@@ -270,7 +270,9 @@ final class AimUpkeepTests: XCTestCase {
     func testOnlyAnActionThatBringsTheAimedWindowUpSelectsIt() {
         XCTAssertFalse(HotkeyAction.closeWindow.selectsAimed)
         XCTAssertFalse(HotkeyAction.minimizeWindow.selectsAimed)
-        for action in [.maximizeWindow, .toggleMaximize, .moveToStart, .moveToEnd] as [HotkeyAction] {
+        XCTAssertFalse(HotkeyAction.moveToStart.selectsAimed)
+        XCTAssertFalse(HotkeyAction.moveToEnd.selectsAimed)
+        for action in [.maximizeWindow, .toggleMaximize] as [HotkeyAction] {
             XCTAssertTrue(action.selectsAimed)
         }
     }

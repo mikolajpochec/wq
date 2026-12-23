@@ -302,8 +302,8 @@ final class WhatsNewWindowController: NSWindowController, NSWindowDelegate {
 
     private static func makeModel(store: PreferencesStore, features: [ShowcasedFeature]) -> TourModel {
         let model = TourModel(store: store) { model in features.map { $0.tip(model) } }
-        // The user turns the pages; a tried feature doesn't flip to the next one by itself.
-        model.autoAdvance = false
+        // The buttons below take Return.
+        model.takesReturn = false
         return model
     }
 

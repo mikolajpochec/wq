@@ -510,7 +510,7 @@ final class StripController {
             // Aiming picks among every window, wherever it is, so no strip is greyed out meanwhile.
             let drawActive = isActive || prefs.stripDisplay == .activeScreenOnly || model.aimingID != nil
             if strip.state.isActive != drawActive { strip.state.isActive = drawActive }
-            let index = space?.index ?? (isActive ? model.currentSpaceIndex : nil)
+            let index = model.headedWorkspaceNumber(onMonitor: id) ?? space?.index ?? (isActive ? model.currentSpaceIndex : nil)
             if strip.state.spaceIndex != index { strip.state.spaceIndex = index }
             let monitor = screens.count > 1 ? Monitors.orderedScreens.firstIndex(of: screen).map { $0 + 1 } : nil
             if strip.state.monitorIndex != monitor { strip.state.monitorIndex = monitor }

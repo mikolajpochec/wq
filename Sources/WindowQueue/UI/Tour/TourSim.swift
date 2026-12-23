@@ -393,6 +393,9 @@ final class TourSim: ObservableObject {
 
     // MARK: - Keys
 
+    /// Return means something here: it picks, focuses or tiles, or is the key being bound.
+    var usesReturn: Bool { aiming || searchOpen || markCapture != nil }
+
     /// Takes a key press the way WindowQueue would. Returns whether it meant something here.
     @discardableResult
     func press(keyCode: Int, flags rawFlags: NSEvent.ModifierFlags, prefs: Preferences, characters: String? = nil) -> Bool {
@@ -828,7 +831,6 @@ final class TourSim: ObservableObject {
                 endAiming()
                 groups.removeAll { $0.id == group.id }
                 dropStaleLock()
-                select(first)
                 flash(.note, "Ungrouped \(group.ids.count) windows")
                 return
             }
@@ -841,7 +843,6 @@ final class TourSim: ObservableObject {
             groups.append(Group(id: nextGroupID, ids: ids))
             nextGroupID += 1
             dropStaleLock()
-            select(ids[0])
             done.insert(.grouped)
             flash(.note, "Grouped \(ids.count) windows")
             return

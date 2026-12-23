@@ -65,7 +65,16 @@ struct HeldForArrival<Item> {
 extension HotkeyAction {
     /// Whether using it on the one window aimed at makes that the selected one.
     /// Closed or minimized, it leaves the keyboard with the window in use, and the selection stays there.
-    var selectsAimed: Bool { self != .closeWindow && self != .minimizeWindow }
+    var selectsAimed: Bool {
+        switch self {
+        case .closeWindow, .minimizeWindow, .moveToStart, .moveToEnd: return false
+        default: return true
+        }
+    }
+
+    /// Goes to another workspace, which does nothing until the switch under way is over. macOS finishes that
+    /// slide first in any case, and the strip would show one workspace and then the other.
+    var isBlockedOnTheWay: Bool { spaceIndex != nil || self == .goToEmptySpace }
 
     /// Whether the action is about the selected window or the desktop in view, and so waits for a desktop on its way.
     /// Ending a recording or a lock on a group is about no window in particular.
