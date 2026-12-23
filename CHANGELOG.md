@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.1 (2026-12-23)
+
+**Selection and focus**
+
+- **Grouping or moving aimed windows leaves you where you are.** Grouping windows from aiming mode, or sending the window you aim at to the start or end of the queue, no longer marks another window than the one you type in, so super+Q closes the right one. To lock cycling to a group you are not in, step into it first or aim at it.
+- **Stepping on from a group you left.** After "Back to the strip", the next step goes to the window before or after the group instead of jumping to an end of the queue.
+- **Launched apps open where you are.** When an app you launch opens its window on another workspace, the window now comes to the workspace you are on instead of taking you away. That includes apps that ask something first, like Chrome with its choice of a profile.
+
+**Strip**
+
+- **The strip changes with the key press.** When you switch workspace, its number, windows and marked window are there at once instead of after the slide.
+- **One switch at a time.** While macOS slides to another workspace, the shortcuts for switching do nothing, instead of lining up another slide behind it.
+- **Aim before you land.** Aiming mode opens during the slide, on the windows of the workspace you are going to.
+
+**Welcome tour**
+
+- **Nothing moves on by itself.** A tip you have tried stays up until you press ↩ or click Next Tip. ↩ also turns the pages, once you have tried what a page asks for.
+- **Every page fits the window.** The Aiming page no longer hides part of its list below a scroll, and Setup shows all its settings at once.
+
 ## 1.7.0 (2026-12-23)
 
 **New**
